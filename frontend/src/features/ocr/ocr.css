@@ -1,0 +1,573 @@
+/* OCR view. Only .ocr-* selectors live here; shared primitives (.btn, .field,
+   .card, .pill) come from the global theme. Everything reads design tokens so the
+   light/dark toggle applies. */
+
+.ocr-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  width: 100%;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-5) var(--space-7);
+  color: var(--fg);
+  font-family: var(--font-body);
+}
+
+.ocr-view .muted {
+  color: var(--fg-muted);
+}
+
+.ocr-small {
+  font-size: 12px;
+}
+
+.ocr-mono {
+  font-family: var(--font-mono);
+}
+
+/* Hero */
+
+.ocr-hero {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ocr-hero h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(28px, 4vw, 44px);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+
+.ocr-hero h1 .muted {
+  font-weight: 500;
+}
+
+.ocr-intro {
+  max-width: 680px;
+  margin: 0;
+  font-size: 14px;
+}
+
+/* Form */
+
+.ocr-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.ocr-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.ocr-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ocr-field-grow {
+  flex: 1 1 240px;
+}
+
+.ocr-field .field {
+  width: 100%;
+}
+
+.ocr-interval {
+  width: 120px;
+}
+
+.ocr-label {
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ocr-step {
+  margin: 0;
+}
+
+.ocr-submit {
+  color: #fff; /* white on Twitch purple in both themes */
+}
+
+/* Region picker */
+
+.ocr-picker {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #000;
+  line-height: 0;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.ocr-picker-image {
+  display: block;
+  width: 100%;
+  height: auto;
+  pointer-events: none;
+}
+
+.ocr-picker-region {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--accent);
+  /* Dim everything outside the region so the selection reads on any frame. */
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+/* Text blocks */
+
+.ocr-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ocr-preview p {
+  margin: 0;
+}
+
+.ocr-text {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  overflow-x: auto;
+  border-radius: var(--radius-xs);
+  background: var(--input);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Errors */
+
+.ocr-error {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+/* Lists */
+
+.ocr-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.ocr-card-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.ocr-card-heading h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ocr-card-heading .muted {
+  font-size: 12px;
+}
+
+.ocr-empty {
+  margin: 0;
+  font-size: 13px;
+}
+
+.ocr-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ocr-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+}
+
+.ocr-row.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ocr-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ocr-row-head,
+.ocr-reading-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ocr-row-channel {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ocr-row-line {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ocr-row-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.ocr-row-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ocr-reading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.ocr-reading:first-child {
+  border-top: 0;
+}
+
+/* Status pill */
+
+.ocr-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-transform: lowercase;
+}
+
+.ocr-status.is-watching {
+  color: var(--accent-text);
+}
+
+.ocr-status.is-error {
+  color: var(--danger);
+}
+
+.ocr-status.is-offline {
+  color: var(--warning);
+}
+
+.ocr-status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+  animation: ocr-pulse 1.4s var(--ease) infinite;
+}
+
+/* Live-check chips */
+
+.ocr-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.ocr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+  color: var(--fg);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+a.ocr-chip:hover {
+  background: var(--card-hover);
+}
+
+.ocr-chip-platform {
+  color: var(--fg-dim);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ocr-chip-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ocr-chip-state {
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.ocr-chip.is-live {
+  border-color: var(--live);
+}
+
+.ocr-chip.is-live .ocr-chip-state {
+  color: var(--live);
+  font-weight: 600;
+}
+
+.ocr-chip.is-error .ocr-chip-state {
+  color: var(--danger);
+}
+
+.ocr-chip.is-missing,
+.ocr-chip.is-offline {
+  border-color: var(--border);
+}
+
+/* Feed capture */
+
+.ocr-mode {
+  align-self: flex-start;
+  margin-top: var(--space-2);
+}
+
+.ocr-form-row-center {
+  align-items: center;
+}
+
+.ocr-form-spacer {
+  flex: 1 1 0;
+}
+
+.ocr-picker:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ocr-picker-region.is-gate {
+  border-color: var(--warning);
+}
+
+/* The capture's other rectangle, for reference while drawing. */
+.ocr-picker-secondary {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px dashed var(--accent);
+  pointer-events: none;
+}
+
+.ocr-picker-secondary.is-gate {
+  border-color: var(--warning);
+}
+
+/* Live view: the scanned frame beside the text read in it. */
+
+.ocr-live {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-4);
+}
+
+.ocr-live-frame {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.ocr-live-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #000;
+}
+
+.ocr-live-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ocr-live-lines,
+.ocr-live-history {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.ocr-live-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-xs);
+  background: var(--input);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.ocr-live-history {
+  max-height: 220px;
+  overflow: auto;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 720px) {
+  .ocr-live {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ocr-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.ocr-section h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ocr-section h4 .muted {
+  margin-left: var(--space-2);
+  font-weight: 400;
+}
+
+.ocr-card-heading h3 .pill {
+  margin-left: var(--space-2);
+  vertical-align: middle;
+}
+
+.ocr-scroll,
+.ocr-table-wrap,
+.ocr-log {
+  max-height: 360px;
+  overflow: auto;
+}
+
+.ocr-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ocr-table th,
+.ocr-table td {
+  padding: 6px var(--space-3) 6px 0;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.ocr-table th {
+  position: sticky;
+  top: 0;
+  background: var(--card);
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.ocr-table .is-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ocr-log {
+  font-size: 12px;
+}
+
+.ocr-log-note {
+  color: var(--accent-text);
+}
+/* Responsive */
+
+@media (max-width: 720px) {
+  .ocr-view {
+    padding: var(--space-5) var(--space-4) var(--space-6);
+  }
+
+  .ocr-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ocr-row-actions {
+    justify-content: flex-end;
+  }
+}
+
+@keyframes ocr-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ocr-status-dot {
+    animation: none;
+  }
+}

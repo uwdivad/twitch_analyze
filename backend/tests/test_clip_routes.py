@@ -91,6 +91,18 @@ async def test_create_clip_registers_job_and_starts_task() -> None:
 
 
 @pytest.mark.anyio
+async def test_create_live_buffer_clip_ignores_the_duration_limit() -> None:
+    request = _request()
+    payload = CreateClipRequest(channel="xqc", mode="live", duration_minutes=30)
+
+    job = await _create(request, payload, FakeClipService(), clip_max_duration_minutes=15)
+
+    assert job.mode == "live"
+    assert job.requested_seconds == 0
+    await request.app.state.clip_tasks[job.job_id]
+
+
+@pytest.mark.anyio
 async def test_create_clip_validation_and_limits() -> None:
     with pytest.raises(HTTPException) as exc:
         await _create(_request(), CreateClipRequest(channel="nonsense"), FakeClipService(), parse=_parse_bad)

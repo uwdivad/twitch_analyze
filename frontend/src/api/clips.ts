@@ -1,4 +1,4 @@
-import type { ClipJob, ClipPlatform } from '../types';
+import type { ClipJob, ClipMode, ClipPlatform } from '../types';
 import { API_BASE, getJson, postJson, readError } from './client';
 
 function clipPath(jobId: string): string {
@@ -7,8 +7,13 @@ function clipPath(jobId: string): string {
 
 // Note: X-API-Key is not sent by the client; this matches the other mutating
 // calls. `require_api_key` is a no-op unless API_AUTH_TOKEN is set.
-export async function createClip(channel: string, durationMinutes: number, platform: ClipPlatform = 'twitch'): Promise<ClipJob> {
-  return postJson<ClipJob>('/api/clips', { channel, platform, duration_minutes: durationMinutes });
+export async function createClip(
+  channel: string,
+  durationMinutes: number,
+  platform: ClipPlatform = 'twitch',
+  mode: ClipMode = 'vod'
+): Promise<ClipJob> {
+  return postJson<ClipJob>('/api/clips', { channel, platform, mode, duration_minutes: durationMinutes });
 }
 
 export async function loadClips(limit = 50): Promise<ClipJob[]> {

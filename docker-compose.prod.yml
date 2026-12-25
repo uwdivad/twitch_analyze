@@ -48,6 +48,13 @@ services:
       - app-settings:/app/data
       - app-logs:/app/logs
 
+  ocr-worker:
+    restart: unless-stopped
+    ports: !override []
+    volumes: !override
+      - app-settings:/app/data
+      - app-logs:/app/logs
+
   audio-capture:
     restart: unless-stopped
     volumes: !override

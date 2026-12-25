@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import signal
 from contextlib import suppress
 from typing import Any
 
@@ -13,6 +12,7 @@ from app.core.json import loads
 from app.core.metrics import WORKER_BATCHES_INSERTED, WORKER_KAFKA_CONNECTED
 from app.models.chat import ChatMessage
 from app.storage.clickhouse import ClickHouseRepository
+from app.workers.batch_consumer import install_stop_signals
 
 logger = logging.getLogger(__name__)
 
@@ -182,9 +182,7 @@ async def main() -> None:
     configure_logging(get_settings(), "clickhouse-consumer")
     start_http_server(9101)
     worker = ClickHouseConsumerWorker()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, worker.stop)
+    install_stop_signals(asyncio.get_running_loop(), worker.stop)
     await worker.run()
 
 

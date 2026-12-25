@@ -120,6 +120,31 @@ services:
       - app-logs:/app/logs
     command: python -m app.workers.transcript_consumer
 
+  # Writes stream OCR readings (topic twitch.stream.ocr) to ClickHouse. The OCR
+  # watches themselves run inside the backend service.
+  ocr-worker:
+    build:
+      context: ./backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: 8123
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-twitch_analyze}
+    ports:
+      - "127.0.0.1:9103:9103"
+    volumes:
+      - ./backend/app:/app/app
+      - app-settings:/app/data
+      - app-logs:/app/logs
+    command: python -m app.workers.ocr_consumer
+
   audio-capture:
     build:
       context: ./backend

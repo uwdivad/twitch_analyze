@@ -18,6 +18,7 @@ import { TopList } from './components/TopList';
 import { TranscriptionPanel } from './components/TranscriptionPanel';
 import { VolumeChart } from './components/VolumeChart';
 import { ClipsView } from './features/clips/ClipsView';
+import { OcrView } from './features/ocr/OcrView';
 import { SettingsView } from './features/settings/SettingsView';
 import { VodView } from './features/vod/VodView';
 import { useLiveMessages } from './hooks/useLiveMessages';
@@ -50,15 +51,16 @@ const DEFAULT_FEATURES: FeatureFlags = {
   transcription: true,
   vod_analysis: true,
   vod_labels: true,
-  audio_capture: false
+  audio_capture: false,
+  ocr: true
 };
 
 function viewFromHash(hash: string): AppView {
   const view = hash.replace(/^#/, '');
-  return view === 'vods' || view === 'clips' || view === 'settings' ? view : 'live';
+  return view === 'vods' || view === 'clips' || view === 'ocr' || view === 'settings' ? view : 'live';
 }
 
-// The active view lives in location.hash (#live / #vods / #clips / #settings) so it
+// The active view lives in location.hash (#live / #vods / #clips / #ocr / #settings) so it
 // survives reloads and works with back/forward.
 function useHashView(): [AppView, (view: AppView) => void] {
   const [view, setViewState] = React.useState<AppView>(() => viewFromHash(window.location.hash));
@@ -455,6 +457,8 @@ export function App() {
           <VodView canAnalyze={features.vod_analysis} canLabel={features.vod_labels} />
         ) : view === 'clips' ? (
           <ClipsView />
+        ) : view === 'ocr' ? (
+          <OcrView canWatch={features.ocr} />
         ) : (
           <div className="live-view">
             <header className="page-header">

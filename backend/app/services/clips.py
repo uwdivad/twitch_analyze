@@ -1,6 +1,13 @@
-"""Save the last N minutes of a channel's in-progress live VOD as an MP4.
+"""Save a clip of a live channel as an MP4.
 
-Pipeline for one ``ClipJob``:
+Two modes. ``vod`` (below) saves the last N minutes of the in-progress VOD. ``live``
+saves the whole buffer of the live playlist, the way a player's clip button works on
+what it has buffered: streamlink resolves the live playlist, every segment listed in
+it at that moment (about 30 s on Twitch) is downloaded, nothing is requested from the
+platform beyond what any viewer's player fetches, and it works for channels that
+record no VOD.
+
+Pipeline for one ``vod`` ``ClipJob``:
 
 1. resolve: ask the platform source (``LiveVodSource``) which archive VOD is being
    recorded for the live channel.
@@ -28,6 +35,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import aiohttp
 
@@ -40,6 +48,15 @@ from app.ingestion.hls import (
     render_playlist,
     tail_segments,
 )
+from app.ingestion.media_tools import (
+    MAX_ERROR_CHARS,
+    STDERR_TAIL_LINES,
+    ToolFailure,
+    resolve_stream_url,
+)
+from app.ingestion.frame_grab import live_page_url, resolve_live_url
+from app.ingestion.media_tools import kill as _kill
+from app.ingestion.media_tools import last_line as _last_line
 from app.ingestion.live_vod import (
     ChannelNotFoundError,
     ChannelNotLiveError,
@@ -56,15 +73,14 @@ __all__ = [
     "build_ffmpeg_command",
     "build_stream_url_command",
     "clip_file_name",
+    "live_clip_file_name",
     "load_clip_jobs",
     "parse_ffmpeg_progress_line",
+    "start_live_clip",
     "vod_page_url",
 ]
 
 PLAYLIST_FETCH_TIMEOUT_SECONDS = 30
-STDERR_TAIL_LINES = 30
-# How much of a stderr/last-line tool message is surfaced on the job record.
-MAX_ERROR_CHARS = 200
 
 ProgressFn = Callable[[float], None]
 StreamUrlFn = Callable[[str, str, float], Awaitable[str]]
@@ -75,8 +91,9 @@ _OUT_TIME_RE = re.compile(r"^out_time=(\d+):(\d{2}):(\d{2})(?:\.(\d+))?\s*$")
 _OUT_TIME_US_RE = re.compile(r"^out_time_us=(-?\d+)\s*$")
 
 
-class ClipFailure(Exception):
-    """Expected failure with a message safe to show to the user."""
+# Expected failure with a message safe to show to the user. Same class as the shared
+# tool failure so errors raised by the media helpers are clip failures too.
+ClipFailure = ToolFailure
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +165,12 @@ def clip_file_name(vod: LiveVod, start_seconds: float, end_seconds: float) -> st
     return f"{login}_{vod.created_at:%Y%m%d}_{_hms(start_seconds)}-{_hms(end_seconds)}.mp4"
 
 
+def live_clip_file_name(channel_login: str, ended_at: datetime, duration_seconds: float) -> str:
+    """Download name such as ``xqc_20260508_191500_live28s.mp4`` (time the clip ends, UTC)."""
+    login = re.sub(r"[^a-z0-9_]+", "", channel_login.lower()) or "clip"
+    return f"{login}_{ended_at:%Y%m%d_%H%M%S}_live{round(duration_seconds)}s.mp4"
+
+
 def load_clip_jobs(output_dir: Path) -> dict[str, ClipJob]:
     """Completed jobs recorded in ``output_dir`` sidecars whose MP4 still exists."""
     jobs: dict[str, ClipJob] = {}
@@ -166,60 +189,14 @@ def load_clip_jobs(output_dir: Path) -> dict[str, ClipJob]:
 
 
 # ---------------------------------------------------------------------------
-# Default collaborators (subprocesses + HTTP)
-#
-# The tools run through the blocking ``subprocess`` API in worker threads rather
-# than ``asyncio.create_subprocess_exec``: uvicorn on Windows serves from a selector
-# event loop, which has no subprocess support (NotImplementedError), and this way the
-# code behaves the same on every platform and loop.
+# Default collaborators (subprocesses + HTTP); the subprocess plumbing is shared
+# with the OCR frame grabber in ``app.ingestion.media_tools``.
 # ---------------------------------------------------------------------------
-
-
-def _last_line(lines: deque[str]) -> str:
-    for line in reversed(lines):
-        if line.strip():
-            return line.strip()[:MAX_ERROR_CHARS]
-    return ""
-
-
-def _kill(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is None:
-        with suppress(OSError):
-            process.kill()
-
-
-def _run_tool(args: list[str], timeout_seconds: float, *, tool: str) -> subprocess.CompletedProcess[bytes]:
-    """Blocking helper: run a tool to completion, capturing stdout and stderr."""
-    try:
-        return subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise ClipFailure(f"{tool} is not installed on the backend host") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ClipFailure(f"Timed out running {tool}") from exc
 
 
 async def streamlink_stream_url(page_url: str, quality: str, timeout_seconds: float) -> str:
     """Resolve the HLS playlist URL for a VOD page with ``streamlink --stream-url``."""
-    command = build_stream_url_command(page_url, quality)
-    try:
-        completed = await asyncio.to_thread(_run_tool, command, timeout_seconds, tool="streamlink")
-    except ClipFailure as exc:
-        if "Timed out" in str(exc):
-            raise ClipFailure("Timed out resolving the VOD stream URL") from exc
-        raise
-    output = completed.stdout.decode("utf-8", errors="replace")
-    urls = [line.strip() for line in output.splitlines() if line.strip().startswith("http")]
-    if completed.returncode != 0 or not urls:
-        errors = deque(completed.stderr.decode("utf-8", errors="replace").splitlines(), maxlen=STDERR_TAIL_LINES)
-        detail = _last_line(errors) or f"streamlink exited with {completed.returncode}"
-        raise ClipFailure(f"Could not resolve the VOD stream: {detail}")
-    return urls[-1]
+    return await resolve_stream_url(build_stream_url_command(page_url, quality), timeout_seconds, what="VOD stream")
 
 
 async def fetch_text(url: str) -> str:
@@ -286,6 +263,45 @@ async def run_ffmpeg(playlist_path: Path, output_path: Path, timeout_seconds: fl
 # ---------------------------------------------------------------------------
 
 
+def start_live_clip(
+    *,
+    settings: Settings,
+    jobs: dict[str, ClipJob],
+    tasks: dict[str, asyncio.Task],
+    platform: str,
+    channel_login: str,
+    origin: str = "",
+) -> ClipJob:
+    """Start a live-buffer clip from inside the process (the OCR capture's auto clip).
+
+    Not counted against ``clip_max_concurrent_jobs``: the buffer is short, so a clip
+    that waits for a free slot would miss the moment it was started for.
+    """
+    now = datetime.now(UTC)
+    job = ClipJob(
+        job_id=str(uuid4()),
+        platform=platform,
+        channel_login=channel_login,
+        mode="live",
+        requested_seconds=0,
+        status="queued",
+        started_at=now,
+        updated_at=now,
+        origin=origin,
+        detail="Queued",
+    )
+    jobs[job.job_id] = job
+    task = asyncio.create_task(ClipService(settings=settings, jobs=jobs, sources={}).run(job.job_id))
+    tasks[job.job_id] = task
+
+    def _on_done(finished: asyncio.Task) -> None:
+        if tasks.get(job.job_id) is finished:
+            tasks.pop(job.job_id, None)
+
+    task.add_done_callback(_on_done)
+    return job
+
+
 class ClipService:
     def __init__(
         self,
@@ -295,6 +311,7 @@ class ClipService:
         sources: dict[str, LiveVodSource],
         output_dir: Path | None = None,
         stream_url: StreamUrlFn | None = None,
+        live_url: StreamUrlFn | None = None,
         fetch: FetchTextFn | None = None,
         ffmpeg: FfmpegFn | None = None,
     ) -> None:
@@ -303,6 +320,7 @@ class ClipService:
         self._sources = sources
         self._output_dir = output_dir or Path(settings.clip_output_dir)
         self._stream_url = stream_url or streamlink_stream_url
+        self._live_url = live_url or resolve_live_url
         self._fetch = fetch or fetch_text
         self._ffmpeg = ffmpeg or run_ffmpeg
 
@@ -366,6 +384,9 @@ class ClipService:
 
     async def _run(self, job_id: str) -> None:
         job = self._jobs[job_id]
+        if job.mode == "live":
+            await self._run_live(job_id)
+            return
         source = self._sources.get(job.platform)
         if source is None:
             raise ClipFailure(f"Unsupported platform: {job.platform}")
@@ -401,14 +422,40 @@ class ClipService:
         clip_end = total
         clip_start = max(total - clip_duration, 0.0)
 
+        self._update(job_id, clip_start_seconds=round(clip_start, 3), clip_end_seconds=round(clip_end, 3))
+        await self._download(job_id, tail, clip_file_name(vod, clip_start, clip_end))
+
+    async def _run_live(self, job_id: str) -> None:
+        """Save every segment the live playlist lists right now."""
+        job = self._jobs[job_id]
+        self._update(job_id, status="resolving", detail="Resolving the live stream", error="")
+        try:
+            playlist_url = await self._live_url(
+                live_page_url(job.platform, job.channel_login),
+                self._settings.clip_stream_quality,
+                self._settings.clip_resolve_timeout_seconds,
+            )
+        except ClipFailure as exc:
+            if "No playable streams" in str(exc):
+                raise ClipFailure(f"{job.channel_login} is not live right now") from exc
+            raise
+        segments = await self._load_segments(playlist_url)
+        ended_at = datetime.now(UTC)
+        if not segments:
+            raise ClipFailure("The live playlist has no downloadable segments")
+        duration = sum(segment.duration for segment in segments)
+        self._update(job_id, clip_ended_at=ended_at)
+        await self._download(job_id, segments, live_clip_file_name(job.channel_login, ended_at, duration))
+
+    async def _download(self, job_id: str, tail: list[Segment], file_name: str) -> None:
+        """Copy ``tail`` into the job's MP4 and record the finished clip."""
+        clip_duration = sum(segment.duration for segment in tail)
         self._output_dir.mkdir(parents=True, exist_ok=True)
         playlist_path = self._playlist_path(job_id)
         playlist_path.write_text(render_playlist(tail), encoding="utf-8")
         self._update(
             job_id,
             status="downloading",
-            clip_start_seconds=round(clip_start, 3),
-            clip_end_seconds=round(clip_end, 3),
             clip_duration_seconds=round(clip_duration, 3),
             downloaded_seconds=0.0,
             detail=f"Downloading {len(tail)} segments ({_hms(clip_duration)})",
@@ -432,7 +479,7 @@ class ClipService:
             job_id,
             status="completed",
             downloaded_seconds=round(clip_duration, 3),
-            file_name=clip_file_name(vod, clip_start, clip_end),
+            file_name=file_name,
             file_size_bytes=size,
             detail=f"Saved {_hms(clip_duration)} ({size / 1_000_000:.1f} MB)",
         )
@@ -443,7 +490,7 @@ class ClipService:
         if is_master_playlist(text):
             variant = best_variant_url(text, playlist_url)
             if not variant:
-                raise ClipFailure("The VOD master playlist lists no variants")
+                raise ClipFailure("The master playlist lists no variants")
             playlist_url = variant
             text = await self._fetch(playlist_url)
         return parse_media_playlist(text, playlist_url)

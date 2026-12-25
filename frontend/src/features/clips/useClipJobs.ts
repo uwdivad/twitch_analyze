@@ -1,7 +1,7 @@
 import React from 'react';
 
 import { createClip, deleteClip, loadClips } from '../../api/clips';
-import type { ClipJob, ClipJobStatus, ClipPlatform } from '../../types';
+import type { ClipJob, ClipJobStatus, ClipMode, ClipPlatform } from '../../types';
 
 const POLL_INTERVAL_MS = 2000;
 const MAX_POLL_FAILURES = 5;
@@ -40,7 +40,7 @@ export type UseClipJobs = {
   isStarting: boolean;
   deletingIds: ReadonlySet<string>;
   error: string;
-  create: (channel: string, durationMinutes: number, platform?: ClipPlatform) => Promise<void>;
+  create: (channel: string, durationMinutes: number, platform?: ClipPlatform, mode?: ClipMode) => Promise<void>;
   remove: (jobId: string) => Promise<void>;
   refresh: () => Promise<void>;
 };
@@ -61,7 +61,7 @@ export function useClipJobs(): UseClipJobs {
   }, [refresh]);
 
   const create = React.useCallback(
-    async (channel: string, durationMinutes: number, platform: ClipPlatform = 'twitch') => {
+    async (channel: string, durationMinutes: number, platform: ClipPlatform = 'twitch', mode: ClipMode = 'vod') => {
       const trimmed = channel.trim();
       if (!trimmed || isStarting) {
         return;
@@ -69,7 +69,7 @@ export function useClipJobs(): UseClipJobs {
       setIsStarting(true);
       setError('');
       try {
-        const job = await createClip(trimmed, durationMinutes, platform);
+        const job = await createClip(trimmed, durationMinutes, platform, mode);
         writeStoredChannel(trimmed);
         setJobs((current) => [job, ...current.filter((item) => item.job_id !== job.job_id)]);
       } catch (err) {

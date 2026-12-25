@@ -1,7 +1,7 @@
 import React from 'react';
 
 import { clipDownloadUrl } from '../../api/clips';
-import type { ClipJob } from '../../types';
+import type { ClipJob, ClipMode } from '../../types';
 import { formatOffset } from '../../utils/format';
 import { ClipForm } from './ClipForm';
 import { isActiveClipStatus, readStoredChannel, useClipJobs } from './useClipJobs';
@@ -42,7 +42,7 @@ function statusLabel(job: ClipJob): string {
     case 'queued':
       return 'queued';
     case 'resolving':
-      return 'finding VOD';
+      return job.mode === 'live' ? 'finding stream' : 'finding VOD';
     case 'downloading':
       return 'downloading';
     case 'completed':
@@ -76,14 +76,21 @@ function ClipRow({ job, isDeleting, onDelete }: ClipRowProps) {
   if (job.video_title) {
     meta.push(job.video_title);
   }
-  if (window) {
+  if (job.origin) {
+    meta.push(job.origin);
+  }
+  const isLive = job.mode === 'live';
+  if (isLive && job.clip_duration_seconds > 0) {
+    meta.push(`${Math.round(job.clip_duration_seconds)} s up to ${formatDateTime(job.clip_ended_at ?? job.started_at)}`);
+  } else if (window) {
     meta.push(`${window} of the VOD`);
   }
   if (job.status === 'completed' && job.file_size_bytes > 0) {
     meta.push(formatBytes(job.file_size_bytes));
   }
   const when = formatDateTime(job.started_at);
-  if (when) {
+  // A live-buffer clip already shows when it ends.
+  if (when && !(isLive && job.clip_duration_seconds > 0)) {
     meta.push(when);
   }
 
@@ -96,7 +103,9 @@ function ClipRow({ job, isDeleting, onDelete }: ClipRowProps) {
             {active ? <span className="clips-status-dot" aria-hidden="true" /> : null}
             {statusLabel(job)}
           </span>
-          <span className="muted clips-small">last {Math.round(job.requested_seconds / 60)} min</span>
+          <span className="muted clips-small">
+            {isLive ? 'live buffer' : `last ${Math.round(job.requested_seconds / 60)} min`}
+          </span>
         </div>
         {meta.length > 0 ? <p className="muted clips-small clips-row-meta">{meta.join(' · ')}</p> : null}
         {active ? (
@@ -152,8 +161,8 @@ export const ClipsView = React.memo(function ClipsView() {
   const initialChannel = React.useMemo(readStoredChannel, []);
 
   const handleCreate = React.useCallback(
-    (channel: string, durationMinutes: number, platform: 'twitch') => {
-      void clips.create(channel, durationMinutes, platform);
+    (channel: string, durationMinutes: number, platform: 'twitch', mode: ClipMode) => {
+      void clips.create(channel, durationMinutes, platform, mode);
     },
     [clips.create]
   );
@@ -173,7 +182,8 @@ export const ClipsView = React.memo(function ClipsView() {
         </h1>
         <p className="muted clips-intro">
           Enter a channel that is live right now. The backend finds the VOD Twitch is recording for that stream and
-          saves its last 5, 10 or 15 minutes as an MP4 you can download here.
+          saves its last 5, 10 or 15 minutes as an MP4 you can download here. "Clip now" instead saves everything the
+          live stream has buffered at that moment (about 30 seconds on Twitch) and needs no VOD.
         </p>
       </header>
 

@@ -82,7 +82,7 @@ class FakeSource:
 class FakeTools:
     """Fake streamlink / HTTP / ffmpeg collaborators that record what they were given."""
 
-    def __init__(self, *, playlists=None, segments=60, ffmpeg_error=None, ffmpeg_delay=0.0):
+    def __init__(self, *, playlists=None, segments=60, ffmpeg_error=None, ffmpeg_delay=0.0, live_error=None):
         self.playlists = playlists or {
             "https://cdn.example/vod/index.m3u8": MASTER,
             "https://cdn.example/vod/chunked/index-dvr.m3u8": _media(segments),
@@ -90,6 +90,8 @@ class FakeTools:
         self.ffmpeg_error = ffmpeg_error
         self.ffmpeg_delay = ffmpeg_delay
         self.stream_url_calls = []
+        self.live_url_calls = []
+        self.live_error = live_error
         self.fetched = []
         self.ffmpeg_calls = []
         self.playlist_text = ""
@@ -97,6 +99,12 @@ class FakeTools:
     async def stream_url(self, page_url, quality, timeout):
         self.stream_url_calls.append((page_url, quality, timeout))
         return "https://cdn.example/vod/index.m3u8"
+
+    async def live_url(self, page_url, quality, timeout):
+        self.live_url_calls.append((page_url, quality, timeout))
+        if self.live_error is not None:
+            raise self.live_error
+        return "https://cdn.example/live/chunked.m3u8"
 
     async def fetch(self, url):
         self.fetched.append(url)
@@ -121,6 +129,7 @@ def _service(tmp_path: Path, jobs, source=None, tools=None, **overrides) -> tupl
         jobs=jobs,
         sources={"twitch": source or FakeSource()},
         stream_url=tools.stream_url,
+        live_url=tools.live_url,
         fetch=tools.fetch,
         ffmpeg=tools.ffmpeg,
     )
@@ -228,6 +237,69 @@ async def test_run_uses_whole_playlist_when_vod_is_shorter_than_requested(tmp_pa
     assert job.clip_end_seconds == 120.0
     assert job.clip_duration_seconds == 120.0
     assert len([line for line in tools.playlist_text.splitlines() if line.startswith("http")]) == 12
+
+
+LIVE = """#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:7442
+#EXT-X-MAP:URI="https://cdn.example/live/init.mp4"
+#EXT-X-PROGRAM-DATE-TIME:2026-10-08T19:00:00.000Z
+#EXTINF:2.000,live
+https://cdn.example/live/7442.mp4
+#EXTINF:2.000,live
+https://cdn.example/live/7443.mp4
+#EXTINF:1.500,live
+https://cdn.example/live/7444.mp4
+#EXT-X-TWITCH-PREFETCH:https://cdn.example/live/7445.mp4
+"""
+
+
+@pytest.mark.anyio
+async def test_live_mode_saves_the_whole_live_playlist_without_a_vod(tmp_path: Path) -> None:
+    jobs = {"job-1": _job(requested_seconds=0).model_copy(update={"mode": "live"})}
+    source = FakeSource()
+    tools = FakeTools(playlists={"https://cdn.example/live/chunked.m3u8": LIVE})
+    service, _ = _service(tmp_path, jobs, source=source, tools=tools)
+
+    await service.run("job-1")
+
+    job = jobs["job-1"]
+    assert job.status == "completed", job.error
+    assert source.calls == [] and tools.stream_url_calls == []  # no VOD lookup
+    assert tools.live_url_calls == [("https://twitch.tv/xqc", "best", 60.0)]
+    assert job.clip_duration_seconds == 5.5
+    assert job.video_id == ""
+    assert job.clip_ended_at is not None
+    assert job.file_name == f"xqc_{job.clip_ended_at:%Y%m%d_%H%M%S}_live6s.mp4"
+    lines = tools.playlist_text.splitlines()
+    # Every listed segment and its init section; the not-yet-complete prefetch one is left out.
+    assert [line for line in lines if line.startswith("http")] == [
+        "https://cdn.example/live/7442.mp4",
+        "https://cdn.example/live/7443.mp4",
+        "https://cdn.example/live/7444.mp4",
+    ]
+    assert '#EXT-X-MAP:URI="https://cdn.example/live/init.mp4"' in lines
+    assert lines[-1] == "#EXT-X-ENDLIST"
+    assert (tmp_path / "job-1.mp4").is_file()
+    assert load_clip_jobs(tmp_path)["job-1"].mode == "live"
+
+
+@pytest.mark.anyio
+async def test_live_mode_reports_an_offline_channel_and_an_empty_playlist(tmp_path: Path) -> None:
+    live = {"mode": "live"}
+    jobs = {"job-1": _job().model_copy(update=live), "job-2": _job("job-2").model_copy(update=live)}
+    offline = FakeTools(live_error=ClipFailure("Could not resolve the live stream: error: No playable streams found"))
+    service, _ = _service(tmp_path, jobs, tools=offline)
+    await service.run("job-1")
+    assert jobs["job-1"].status == "failed"
+    assert jobs["job-1"].error == "xqc is not live right now"
+
+    empty = FakeTools(playlists={"https://cdn.example/live/chunked.m3u8": "#EXTM3U\n"})
+    service, _ = _service(tmp_path, jobs, tools=empty)
+    await service.run("job-2")
+    assert "no downloadable segments" in jobs["job-2"].error
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.anyio

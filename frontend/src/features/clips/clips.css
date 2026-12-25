@@ -58,7 +58,7 @@
 
 .clips-form {
   display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) auto auto;
+  grid-template-columns: 140px minmax(0, 1fr) auto auto auto;
   align-items: end;
   gap: var(--space-3);
   padding: var(--space-4);

@@ -23,6 +23,8 @@ ENV_ONLY_SETTINGS = frozenset(
         "kafka_transcript_topic",
         "kafka_consumer_group",
         "kafka_transcript_consumer_group",
+        "kafka_ocr_topic",
+        "kafka_ocr_consumer_group",
         "clickhouse_host",
         "clickhouse_port",
         "clickhouse_username",
@@ -114,6 +116,39 @@ class Settings(BaseSettings):
     clip_resolve_timeout_seconds: float = 60.0
     clip_download_timeout_seconds: float = 600.0
 
+    # Stream OCR watches: OCR a region of a live stream, let an LLM agent check who
+    # named there is live.
+    enable_ocr: bool = True
+    kafka_ocr_topic: str = "twitch.stream.ocr"
+    kafka_ocr_consumer_group: str = "clickhouse-ocr-writer"
+    # Holds watches.json (the watch definitions).
+    ocr_data_dir: str = "data/ocr"
+    ocr_max_watches: int = Field(default=4, ge=1, le=20)
+    ocr_default_interval_seconds: int = Field(default=10, ge=2, le=3600)
+    # Mean OCR score (0..1) a sample needs before its text counts.
+    ocr_min_confidence: float = Field(default=0.6, ge=0.0, le=1.0)
+    # Identical consecutive samples required before text is saved (debounce).
+    ocr_stable_samples: int = Field(default=2, ge=1, le=10)
+    # streamlink quality list; OCR needs resolution more than frame rate.
+    ocr_stream_quality: str = "720p,720p60,best"
+    ocr_resolve_timeout_seconds: float = 60.0
+    ocr_frame_timeout_seconds: float = 30.0
+    # Comma-separated platforms the agent may look up: twitch, kick, youtube.
+    ocr_lookup_platforms: str = "twitch,kick,youtube"
+    ocr_agent_max_steps: int = Field(default=4, ge=1, le=10)
+    # The same text within this window reuses the previous agent result.
+    ocr_agent_cooldown_seconds: float = Field(default=300.0, ge=0.0)
+    # Empty falls back to openai_summary_model.
+    openai_ocr_agent_model: str = ""
+    # Optional: enables YouTube channel search for the agent (Data API search.list).
+    youtube_api_key: str = ""
+    # OCR feed captures: read a region every second for a set time and look up the
+    # player names in it. Captures are stored under <ocr_data_dir>/captures.
+    ocr_capture_max_concurrent: int = Field(default=2, ge=1, le=10)
+    ocr_capture_max_minutes: int = Field(default=240, ge=1, le=1440)
+    # Small text such as a kill feed needs the source resolution.
+    ocr_capture_stream_quality: str = "best"
+
     @property
     def channel_logins(self) -> list[str]:
         return [part.strip().lower() for part in self.twitch_channels.split(",") if part.strip()]
@@ -122,6 +157,12 @@ class Settings(BaseSettings):
     def audio_channel_logins(self) -> list[str]:
         channels = self.audio_capture_channels or self.twitch_channels
         return [part.strip().lower() for part in channels.split(",") if part.strip()]
+
+    @property
+    def ocr_lookup_platform_list(self) -> list[str]:
+        known = ("twitch", "kick", "youtube")
+        requested = [part.strip().lower() for part in self.ocr_lookup_platforms.split(",") if part.strip()]
+        return [platform for platform in known if platform in requested]
 
     @property
     def cors_origin_list(self) -> list[str]:

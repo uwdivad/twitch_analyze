@@ -203,6 +203,44 @@ sequenceDiagram
     UI->>API: POST /api/vods/{id}/label (optional, OpenAI titles)
 ```
 
+## Stream OCR Watch Flow
+
+```mermaid
+sequenceDiagram
+    participant UI as OcrView (React)
+    participant API as FastAPI /api/ocr
+    participant Loop as OcrWatchManager loop
+    participant Tools as streamlink + ffmpeg
+    participant OCR as RapidOCR (local)
+    participant Agent as LiveLookupAgent (OpenAI)
+    participant Sites as Twitch / Kick / YouTube
+    participant Kafka as Kafka twitch.stream.ocr
+    participant Consumer as OCR Consumer
+    participant CH as ClickHouse
+
+    UI->>API: POST /api/ocr/snapshot {channel}
+    API-->>UI: full-frame JPEG (draw the region)
+    UI->>API: POST /api/ocr/watches {channel, region, interval, hint}
+    API->>Loop: start watch task
+    loop every interval_seconds
+        Loop->>Tools: resolve live URL (cached), grab 1 cropped frame
+        Tools-->>Loop: PNG
+        Loop->>OCR: read text
+        Loop->>Loop: debounce (stable N samples, changed, confident)
+    end
+    Loop->>Kafka: OcrReading (agent_status=pending)
+    Loop->>Agent: text + hint
+    Agent->>Sites: check_live / search_channels (tool calls)
+    Sites-->>Agent: LiveStatus results
+    Loop->>Kafka: same reading_id with outcome (newer updated_at)
+    Kafka-->>Consumer: consume in batches
+    Consumer->>CH: insert stream_ocr_readings (ReplacingMergeTree keeps newest)
+    loop while a watch is enabled
+        UI->>API: GET /api/ocr/watches, /api/ocr/readings
+        API->>CH: stored readings (merged with the in-memory recent buffer)
+    end
+```
+
 ## Flow Notes
 
 - Kafka is required in the main ingestion path so the project exercises durable streamed-data handling from the beginning.
