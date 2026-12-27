@@ -13,10 +13,14 @@ from app.core.logging_setup import configure_logging
 from app.core.metrics import CHAT_MESSAGES_INGESTED
 from app.ingestion.manager import IngestionManager
 from app.models.chat import ChatMessage
-from app.services.clips import load_clip_jobs
+from app.services.clips import load_clip_jobs, start_live_clip
 from app.services.stream_status import StreamStatusService
 from app.storage.clickhouse import ClickHouseRepository
-from app.storage.kafka import KafkaChatProducer
+from app.services.ocr_agent import build_lookup_agent
+from app.services.ocr_capture import OcrCaptureManager
+from app.services.ocr_engine import RapidOcrEngine
+from app.services.ocr_watch import OcrWatchManager
+from app.storage.kafka import KafkaChatProducer, KafkaJsonProducer
 from app.storage.realtime import RealtimeHub
 
 configure_logging(get_settings(), "api")
@@ -61,6 +65,51 @@ async def lifespan(app: FastAPI):
     app.state.stream_status = StreamStatusService()
 
     await app.state.kafka.start()
+
+    # Stream OCR watches: their own producer/topic; the watch loops run in this process.
+    app.state.ocr = None
+    app.state.ocr_kafka = KafkaJsonProducer(settings.kafka_bootstrap_servers, settings.kafka_ocr_topic)
+    try:
+        await app.state.clickhouse.ensure_ocr_schema()
+    except Exception:
+        logger.warning("Failed to ensure OCR readings schema in ClickHouse", exc_info=True)
+    app.state.ocr_captures = None
+    ocr_engine = RapidOcrEngine()
+    try:
+        await app.state.ocr_kafka.start()
+        app.state.ocr = OcrWatchManager(
+            settings_provider=get_settings,
+            publisher=app.state.ocr_kafka,
+            engine=ocr_engine,
+            agent_factory=build_lookup_agent,
+            data_dir=Path(settings.ocr_data_dir),
+        )
+        await app.state.ocr.start()
+    except Exception:
+        logger.exception("Failed to start stream OCR watches; the OCR endpoints will answer 503")
+        app.state.ocr = None
+    # OCR feed captures share the engine (one frame at a time) and the OCR topic.
+    try:
+        app.state.ocr_captures = OcrCaptureManager(
+            settings_provider=get_settings,
+            engine=ocr_engine,
+            agent_factory=build_lookup_agent,
+            data_dir=Path(settings.ocr_data_dir),
+            publisher=app.state.ocr_kafka,
+            remember=app.state.ocr.remember if app.state.ocr is not None else None,
+            clip=lambda platform, login, origin: start_live_clip(
+                settings=get_settings(),
+                jobs=app.state.clip_jobs,
+                tasks=app.state.clip_tasks,
+                platform=platform,
+                channel_login=login,
+                origin=origin,
+            ).job_id,
+        )
+        await app.state.ocr_captures.start()
+    except Exception:
+        logger.exception("Failed to start OCR feed captures; the capture endpoints will answer 503")
+        app.state.ocr_captures = None
 
     async def handle_message(message: ChatMessage) -> None:
         source = str(message.raw_event.get("source", "eventsub"))
@@ -123,6 +172,20 @@ async def lifespan(app: FastAPI):
                 pass
             except Exception:
                 logger.exception("Clip task raised during shutdown")
+        try:
+            if app.state.ocr_captures is not None:
+                await app.state.ocr_captures.stop()
+        except Exception:
+            logger.exception("Failed to stop OCR feed captures during shutdown")
+        try:
+            if app.state.ocr is not None:
+                await app.state.ocr.stop()
+        except Exception:
+            logger.exception("Failed to stop OCR watches during shutdown")
+        try:
+            await app.state.ocr_kafka.stop()
+        except Exception:
+            logger.exception("Failed to stop OCR Kafka producer during shutdown")
         try:
             await app.state.stream_status.aclose()
         except Exception:

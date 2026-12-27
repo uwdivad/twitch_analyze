@@ -1,7 +1,7 @@
 import React from 'react';
 
 import { Segmented } from '../../components/ui/Segmented';
-import type { ClipPlatform } from '../../types';
+import type { ClipMode, ClipPlatform } from '../../types';
 
 export const DURATION_OPTIONS: ReadonlyArray<{ value: '5' | '10' | '15'; label: string }> = [
   { value: '5', label: '5 min' },
@@ -16,7 +16,7 @@ const PLATFORM_OPTIONS: ReadonlyArray<{ value: ClipPlatform; label: string }> = 
 type ClipFormProps = {
   initialChannel: string;
   isStarting: boolean;
-  onCreate: (channel: string, durationMinutes: number, platform: ClipPlatform) => void;
+  onCreate: (channel: string, durationMinutes: number, platform: ClipPlatform, mode: ClipMode) => void;
 };
 
 export function ClipForm({ initialChannel, isStarting, onCreate }: ClipFormProps) {
@@ -30,7 +30,7 @@ export function ClipForm({ initialChannel, isStarting, onCreate }: ClipFormProps
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (canSubmit) {
-      onCreate(channel.trim(), Number(duration), platform);
+      onCreate(channel.trim(), Number(duration), platform, 'vod');
     }
   };
 
@@ -80,6 +80,16 @@ export function ClipForm({ initialChannel, isStarting, onCreate }: ClipFormProps
         aria-busy={isStarting}
       >
         {isStarting ? 'Starting…' : 'Save clip'}
+      </button>
+
+      <button
+        type="button"
+        className="btn btn-primary"
+        disabled={!canSubmit}
+        title="Save everything the live stream has buffered right now (about 30 seconds on Twitch). Works without a VOD."
+        onClick={() => onCreate(channel.trim(), Number(duration), platform, 'live')}
+      >
+        Clip now
       </button>
     </form>
   );

@@ -25,6 +25,7 @@ from app.models.chat import (
     TranscriptSegment,
     VolumePoint,
 )
+from app.models.ocr import LiveStatus, OcrReading, OcrRegion
 from app.models.vod import VodActivityBucket, VodAnalysis, VodPeak
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,48 @@ VOD_ANALYSES_DDL = """
     )
     ENGINE = ReplacingMergeTree(updated_at)
     ORDER BY video_id
+"""
+
+OCR_READING_COLUMNS: tuple[str, ...] = (
+    "reading_id",
+    "watch_id",
+    "platform",
+    "channel_login",
+    "session_id",
+    "captured_at",
+    "text",
+    "confidence",
+    "region",
+    "agent_status",
+    "agent_summary",
+    "live_checks",
+    "model",
+    "error",
+    "updated_at",
+)
+
+OCR_READINGS_DDL = """
+    CREATE TABLE IF NOT EXISTS stream_ocr_readings
+    (
+        reading_id String,
+        watch_id String,
+        platform LowCardinality(String),
+        channel_login LowCardinality(String),
+        session_id String,
+        captured_at DateTime64(3, 'UTC'),
+        text String,
+        confidence Float32,
+        region String,
+        agent_status LowCardinality(String),
+        agent_summary String,
+        live_checks String,
+        model LowCardinality(String) DEFAULT '',
+        error String,
+        updated_at DateTime64(3, 'UTC') DEFAULT now64(3)
+    )
+    ENGINE = ReplacingMergeTree(updated_at)
+    PARTITION BY toYYYYMM(captured_at)
+    ORDER BY (channel_login, watch_id, captured_at, reading_id)
 """
 
 
@@ -559,6 +602,47 @@ class ClickHouseRepository:
         async with self._lock:
             await asyncio.to_thread(self._client.command, query)
 
+    async def ensure_ocr_schema(self) -> None:
+        """Idempotently create the OCR readings table (existing volumes predate it)."""
+        async with self._lock:
+            await asyncio.to_thread(self._client.command, OCR_READINGS_DDL)
+
+    async def insert_ocr_readings(self, readings: list[OcrReading]) -> None:
+        """Insert full rows; a later ``updated_at`` for the same reading replaces the earlier row."""
+        if not readings:
+            return
+        rows = [self._ocr_reading_row(reading) for reading in readings]
+        async with self._lock:
+            await asyncio.to_thread(
+                self._client.insert,
+                "stream_ocr_readings",
+                rows,
+                column_names=list(OCR_READING_COLUMNS),
+            )
+
+    async def ocr_readings(self, watch_id: str | None = None, limit: int = 50) -> list[OcrReading]:
+        """Newest readings first, one row per reading (the latest version)."""
+        columns = ", ".join(OCR_READING_COLUMNS)
+        params: dict[str, Any] = {"limit": limit}
+        where = ""
+        if watch_id:
+            where = "WHERE watch_id = %(watch_id)s"
+            params["watch_id"] = watch_id
+        query = f"""
+            SELECT {columns}
+            FROM (
+                SELECT {columns}
+                FROM stream_ocr_readings
+                {where}
+                ORDER BY updated_at DESC
+                LIMIT 1 BY reading_id
+            )
+            ORDER BY captured_at DESC
+            LIMIT %(limit)s
+        """
+        result = await self._query(query, params)
+        return [self._ocr_reading_from_row(row) for row in result.result_rows]
+
     async def ensure_vod_schema(self) -> None:
         """Idempotently migrate existing volumes for VOD analysis.
 
@@ -899,6 +983,46 @@ class ClickHouseRepository:
             segment.status,
             segment.error,
             segment.created_at,
+        )
+
+    def _ocr_reading_row(self, reading: OcrReading) -> tuple[Any, ...]:
+        """Row in ``OCR_READING_COLUMNS`` order; region and live checks are JSON strings."""
+        return (
+            reading.reading_id,
+            reading.watch_id,
+            reading.platform,
+            reading.channel_login,
+            reading.session_id,
+            reading.captured_at,
+            reading.text,
+            float(reading.confidence),
+            dumps(reading.region.model_dump(mode="json")),
+            reading.agent_status,
+            reading.agent_summary,
+            dumps([check.model_dump(mode="json") for check in reading.live_checks]),
+            reading.model,
+            reading.error,
+            reading.updated_at,
+        )
+
+    def _ocr_reading_from_row(self, row: Sequence[Any]) -> OcrReading:
+        raw_checks = loads(row[11]) if row[11] else []
+        return OcrReading(
+            reading_id=str(row[0]),
+            watch_id=str(row[1]),
+            platform=str(row[2]),
+            channel_login=str(row[3]),
+            session_id=str(row[4]),
+            captured_at=self._as_utc(row[5]),
+            text=str(row[6]),
+            confidence=float(row[7]),
+            region=OcrRegion.model_validate(loads(row[8])),
+            agent_status=str(row[9]),
+            agent_summary=str(row[10]),
+            live_checks=[LiveStatus.model_validate(check) for check in raw_checks],
+            model=str(row[12] or ""),
+            error=str(row[13] or ""),
+            updated_at=self._as_utc(row[14]),
         )
 
     def _vod_analysis_row(self, analysis: VodAnalysis) -> tuple[Any, ...]:

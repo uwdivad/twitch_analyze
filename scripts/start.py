@@ -177,6 +177,11 @@ def command_for(service: str, install_frontend: bool) -> tuple[list[str], Path, 
         ensure_infra_reachable()
         return ([python_executable(), "-m", "app.workers.clickhouse_consumer"], BACKEND, env)
 
+    if service == "ocr-worker":
+        ensure_env_file()
+        ensure_infra_reachable()
+        return ([python_executable(), "-m", "app.workers.ocr_consumer"], BACKEND, env)
+
     if service == "frontend":
         if install_frontend:
             ensure_frontend_dependencies()
@@ -238,7 +243,7 @@ def kill_process_tree(process: subprocess.Popen) -> None:
 
 def run_all(install_frontend: bool) -> int:
     start_infra()
-    services = ["backend", "worker", "frontend"]
+    services = ["backend", "worker", "ocr-worker", "frontend"]
     processes: list[subprocess.Popen] = []
 
     try:
@@ -269,8 +274,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Start Twitch Analyze services.")
     parser.add_argument(
         "service",
-        choices=["infra", "backend", "worker", "frontend", "all"],
-        help="Service to start. Use 'all' for infra, backend API, ClickHouse worker, and frontend.",
+        choices=["infra", "backend", "worker", "ocr-worker", "frontend", "all"],
+        help="Service to start. Use 'all' for infra, backend API, ClickHouse worker, OCR worker, and frontend.",
     )
     parser.add_argument(
         "--no-install",

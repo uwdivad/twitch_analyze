@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import signal
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from app.core.config import get_settings
 from app.core.logging_setup import configure_logging
 from app.models.chat import TranscriptSegment
 from app.storage.kafka import KafkaJsonProducer
+from app.workers.batch_consumer import install_stop_signals
 
 logger = logging.getLogger(__name__)
 
@@ -479,9 +479,7 @@ class AudioCaptureWorker:
 async def main() -> None:
     configure_logging(get_settings(), "audio-capture")
     worker = AudioCaptureWorker()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, worker.stop)
+    install_stop_signals(asyncio.get_running_loop(), worker.stop)
     await worker.run()
 
 

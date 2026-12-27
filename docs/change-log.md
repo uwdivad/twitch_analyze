@@ -683,3 +683,136 @@ Against the live platforms from this host: `lofigirl` → Twitch live (294 viewe
 UI (Playwright driving the system Chrome headlessly, Vite on 5173 proxied to that backend): `lofigirl` → Twitch and YouTube cards embed the live players, Kick shows the offline card with avatar and **Open channel**; `mkbhd` → offline on all three (YouTube resolves the display name "Marques Brownlee" and avatar). **Edit** on the YouTube card with `@mkbhd` → the card re-checks only that platform (`?name=lofigirl&youtube=%40mkbhd`), shows the "custom" tag, and the Twitch iframe is left untouched; switching to Clips and back restores the search and the override from sessionStorage. Light and dark themes, 1440 px and 390 px, no horizontal overflow. At 390 px the Twitch embed shows its play button instead of autoplaying (Twitch requires a player of at least 400×300 for autoplay).
 
 Screenshots: `docs/screenshots/streams-view-dark-1440.png`, `streams-view-light-1440.png`, `streams-view-dark-390.png`, `streams-view-dark-1440-offline.png`, `streams-view-dark-1440-override.png`.
+
+## 2026-12-22 - Stream OCR Watches With A Live-Lookup Agent
+
+### Reason
+
+Wanted to read text from a fixed region of a live stream's video (for example a name on an overlay), keep that text, and act on it automatically: find out whether the channels it names are live on Twitch, Kick or YouTube.
+
+### Change
+
+- New **OCR** view (`#ocr`): enter a live Twitch channel, grab a frame, drag a rectangle over the text, test the read, start a watch. Watches list their status and current text; readings list the saved text with one chip per live check.
+- Backend watch loop (`app/services/ocr_watch.py`, tasks in the API process): `streamlink --stream-url` resolves the live playlist, ffmpeg grabs one cropped frame per interval (`app/ingestion/frame_grab.py`), RapidOCR reads it locally (`app/services/ocr_engine.py`). Text is saved only when it is confident, identical for `OCR_STABLE_SAMPLES` samples and different from the last saved text.
+- Lookup agent (`app/services/ocr_agent.py`): OpenAI Responses API with two read-only tools, `check_live` and `search_channels`, over per-platform sources in `app/ingestion/live_status.py` (Twitch web GQL, Kick `/api/v2/channels/<slug>`, YouTube `/@handle/live`). The stored result is the list of `check_live` tool results, not the model's claims; the model's last message is kept as a summary only.
+- Storage: each reading is published to Kafka topic `twitch.stream.ocr` twice with the same `reading_id` (pending, then with the agent outcome). New worker `app/workers/ocr_consumer.py` writes `stream_ocr_readings` (`ReplacingMergeTree(updated_at)`). The consumer loop shared with the transcript worker now lives in `app/workers/batch_consumer.py`.
+- Routes: `POST /api/ocr/snapshot`, `POST /api/ocr/preview`, `GET/POST /api/ocr/watches`, `PATCH/DELETE /api/ocr/watches/{id}`, `GET /api/ocr/readings`. Feature flag `ENABLE_OCR`; new Settings group "Stream OCR".
+- streamlink/ffmpeg subprocess helpers moved from `app/services/clips.py` to `app/ingestion/media_tools.py` and are shared by clips and frame grabs.
+- New dependencies: `rapidocr`, `onnxruntime`. New compose service `ocr-worker` (metrics on 9103); `scripts/start.py` gained `ocr-worker` and starts it with `all`.
+
+### Result
+
+A watch on a region with steady text produces one saved reading per text change, each with the channels the agent looked up and whether they are live. Watch definitions survive restarts (`OCR_DATA_DIR/watches.json`); readings are in ClickHouse.
+
+Behavior notes:
+
+- Only Twitch streams can be watched. Lookups cover Twitch, Kick and YouTube.
+- Text that changes on every sample (counters, timers, chat) is never saved: the debounce needs the same text twice in a row.
+- Frames are a few seconds behind live, and during a Twitch ad break the frame can be the ad placeholder.
+- The on-screen text is untrusted input to the model. It is passed as delimited data and the model's only tools are the two lookups; handles are validated per platform before any request is made.
+- Without `OPENAI_API_KEY` the text is still read and saved and readings are marked `skipped`.
+- The Kick and YouTube lookups use the sites' own pages, not official APIs, and can be blocked or change. A blocked lookup shows as "lookup failed" on that chip only. YouTube channel search needs `YOUTUBE_API_KEY` and was not exercised (no key available); live checks do not need it.
+- The Docker image was not rebuilt with the new dependencies in this change.
+
+### Verification
+
+```bash
+cd backend && PYTHONPATH=. pytest      # 385 passed; 1 pre-existing Windows-only failure in test_audio_capture.py
+cd frontend && npm run build           # tsc + vite clean (existing >500 kB chunk warning only)
+docker compose config --quiet          # passed
+```
+
+End to end on Windows, backend on port 8001 without `--reload`, Kafka + ClickHouse from Compose, `ocr-worker` running:
+
+- Live-status sources against real channels: Twitch live/unknown, Kick live/offline, YouTube live/offline all correct; Twitch search returned the expected channel first.
+- `POST /api/ocr/snapshot` returned a 1280x720 JPEG in about 3 s; `POST /api/ocr/preview` read the region; an offline channel answered 502 "No playable streams found"; an out-of-frame region answered 422.
+- A watch on a ticking counter sampled every 3 s and saved nothing (text never repeated).
+- A watch on a channel showing a steady title saved one reading after two samples. The agent (gpt-5.2) made three `check_live` calls and the reading listed Twitch live, YouTube live, Kick offline. ClickHouse held two rows for the `reading_id` (pending, completed) and `FINAL` returned the completed one.
+- UI (Playwright, Vite on 5174): grab frame, drag a region, Test OCR, watch row and reading with chips rendered; no console errors.
+
+## 2026-12-25 - Fix Worker Startup Crash On Windows
+
+### Reason
+
+`app.workers.clickhouse_consumer` and `app.workers.audio_capture` called `loop.add_signal_handler` directly, which raises `NotImplementedError` on Windows event loops. The ClickHouse consumer exited right after subscribing, so local (non-Docker) startup ran the API without anything writing chat to ClickHouse.
+
+### Change
+
+Both workers now use `install_stop_signals` from `app/workers/batch_consumer.py`, which skips signal handlers where the loop does not support them (Ctrl+C still ends the process).
+
+### Verification
+
+Ran `python -m app.workers.clickhouse_consumer` on Windows: it joined the consumer group and inserted a batch into ClickHouse. Backend tests: 385 passed, 1 failed (`test_audio_capture` path-separator assertion, a separate Windows-only test issue).
+
+## 2026-12-25 - OCR Feed Captures
+
+### Reason
+
+`notebooks/ocr_feed_capture.ipynb` worked out how to read a scrolling feed (a Warzone kill feed) from a live stream and look up the player names in it. A watch cannot do that: it saves text only when the same text repeats, and a feed never repeats. This change brings the notebook's logic and workflow into the app.
+
+### Change
+
+New "Feed capture" tab in the OCR view (`#ocr`), next to "Watches".
+
+- **Capture** (`app/services/ocr_capture.py`, `OcrCaptureManager`, `app.state.ocr_captures`): for a set number of minutes, one ffmpeg stays connected to the stream (`app/ingestion/frame_stream.py`) and sends a cropped PNG every `interval_seconds` (default 1); every frame is OCR'd and logged.
+- **Match gate** (optional, on by default in the form): the region is read only while a long number (the match ID) shows in a second region. The number is looked for every 10 s; after a miss during a match the next frames are checked too and 3 misses in a row pause the capture. Frames between checks are dropped without OCR while paused. ffmpeg sends the smallest rectangle holding both regions.
+- **Names** (`app/services/ocr_names.py`): the notebook's name rules, ported unchanged (name pattern, 0.82 spelling similarity, streamer recognition, clan tags, game-word list). While the capture runs, a name read in 2 samples is looked up once on each lookup platform: exact handle first, then the platform's search with a 0.85 similarity bar and a confirming live check. Modes: names on the streamer's line (default), every name, or off.
+- **Analysis** (`GET /api/ocr/captures/{id}/analysis`): lines over time, all names (merged spellings, on screen / feed, game words last) and names on the streamer's line with their order.
+- **Search step** (`POST .../search`) looks up the names the analysis found (up to 25 new names per run); **agent step** (`POST .../agent`) sends the recurring lines to the existing lookup agent.
+- **Live view** (`GET /api/ocr/captures/{id}/frame`, `CaptureLiveView.tsx`): an open capture shows, side by side, the frame the backend scanned last and the text read in that same frame, refreshed about once a second, with the text of the previous frames underneath. Picture and text come from one response, so they always belong together. For a frame skipped by the match gate it shows the rectangle holding the region and the match-number area and says it was not read. The frame is kept in memory only (one per capture, gone after a restart) and is turned into a JPEG only when the dashboard asks for it. Checked live: sample #27 of a running capture showed the scanned crop next to its 8 lines.
+- Region picker: arrow keys move the region one frame pixel, Shift + arrows resize it; the capture form draws two rectangles and remembers them in the browser.
+- New settings: `OCR_CAPTURE_MAX_CONCURRENT` (2), `OCR_CAPTURE_MAX_MINUTES` (240), `OCR_CAPTURE_STREAM_QUALITY` (`best`).
+
+Routes: `POST /api/ocr/captures/preview`, `GET/POST /api/ocr/captures`, `GET /api/ocr/captures/{id}`, `GET .../analysis`, `GET .../log` (text file in the notebook's format), `POST .../stop`, `POST .../search`, `POST .../agent`, `DELETE /api/ocr/captures/{id}`.
+
+Storage:
+
+- The per-second samples are a file, as in the notebook: `<OCR_DATA_DIR>/captures/<id>.jsonl` (log) and `<id>.json` (the capture with its lookups). Finished captures are listed from there at startup; one that was running during a restart is marked stopped.
+- Each name lookup is also published once to the OCR Kafka topic as an `OcrReading` (the feed line plus the live checks), so lookups reach ClickHouse through the `ocr-worker` and show in the Readings list. No new topic or table.
+
+Behavior notes:
+
+- Differences from the notebook: the desktop (tkinter) picker is the browser picker; game words are never dropped from the analysis (the notebook's `DROP_IGNORE_WORDS` switch, off by default, is not exposed); a stream interruption is retried 3 times before the capture ends; the search step skips names already looked up.
+- The gate's digit count, check interval and miss count are request fields with the notebook's defaults; the form does not expose them.
+- An in-game name is not a channel name: a hit means a channel with that name exists.
+- A capture decodes the stream at source quality for its whole length, which costs far more CPU and bandwidth than a watch.
+
+### Verification
+
+```bash
+cd backend && PYTHONPATH=. pytest      # 412 passed; 1 pre-existing Windows-only failure in test_audio_capture.py
+cd frontend && npm run build           # tsc + vite clean (existing >500 kB chunk warning only)
+```
+
+End to end on Windows, backend on port 8001 with an isolated `OCR_DATA_DIR`, Kafka + ClickHouse from Compose:
+
+- `POST /api/ocr/captures/preview` on four live Warzone channels read a 21-22 digit match number in the default gate region on each.
+- Two 2-minute captures at 1 s ran side by side (a third start answered 429): 115 and 114 samples. The gated one made 12 match-number checks and 22 live lookups (one via Twitch search, `agressorfirs` -> `agressorfirst`); its lookups came back from `GET /api/ocr/readings`.
+- Analysis of 114 samples took about 2 s. The search step looked up 5 names; the agent step completed (gpt-5.2, 6 checks); the log download matched the notebook's format.
+- UI (Playwright, Vite on 5174): Feed capture tab, grabbed frame with both rectangles, capture list, lookups, tables and log rendered; no console errors.
+- Not exercised live: a match going off screen (the gate pause), a stream ending mid-capture, and arrow-key nudging. The first two are covered by unit tests with scripted frames.
+
+## 2026-12-25 - Live-Buffer Clips ("Clip now")
+
+- `POST /api/clips` takes `mode`: `"vod"` (default, unchanged: the last N minutes of the in-progress VOD) or `"live"`. A live clip saves every segment the live playlist lists at that moment, which is what a viewer's player has buffered. Measured on Twitch: 14 two-second segments, about 28 s. The longer buffer behind Twitch's own clip button is only given to a logged-in account that creates a real, public clip, so it is not used.
+- `ClipService._run_live`: streamlink resolves the live playlist, the segments (with their `EXT-X-MAP` init section) are written to a local VOD playlist and copied to MP4 by the same ffmpeg step as VOD clips. No VOD lookup, so it works for channels with past broadcasts off. `duration_minutes` and `CLIP_MAX_DURATION_MINUTES` do not apply; the concurrency limit does. An offline channel fails with "<channel> is not live right now".
+- `ClipJob` gained `mode` (old sidecars read as `"vod"`) and `clip_ended_at`; live clips are named `<login>_<YYYYMMDD_HHMMSS>_live<N>s.mp4` (UTC).
+- Clips view: a "Clip now" button beside "Save clip"; live clips are labelled "live buffer" with their length.
+- Checked live: a clip of a live channel finished in 7 s as a 28.0 s 1080p H.264/AAC MP4 (24.8 MB); an offline channel gave the message above.
+
+```bash
+cd backend && PYTHONPATH=. pytest tests/test_clips.py tests/test_clip_routes.py   # 25 passed
+cd frontend && npm run build
+```
+
+## 2026-12-25 - Auto Clip From OCR Captures
+
+- New capture option `auto_clip` (form checkbox "Clip accounts found live in the same game", off by default). When a name looked up while capturing has a live Twitch account whose category equals the scanned channel's category (case-insensitive), a live-buffer clip of that account is started at once and listed under Clips.
+- The scanned channel's category is read through the same `LiveStatusSource` and re-checked at most once a minute. No clip when the category is unknown, differs, the account is on Kick or YouTube (clips are Twitch only), or it is the scanned channel itself. The reason is stored on the account (`clip_note`) and written to the capture log; `clip_job_id` links the lookup to the clip, and `ClipJob.origin` says why the clip exists.
+- Only lookups made while capturing clip. The later "Search for accounts" step does not: by then the moment is no longer in the ~28 s buffer. For the same reason auto clips are not held back by `CLIP_MAX_CONCURRENT_JOBS`.
+- Checked with real lookups and the real clip step (scripted frames): scanning one live channel, a name live in the same category was clipped (28 s MP4), a name live in another category was not.
+
+```bash
+cd backend && PYTHONPATH=. pytest tests/test_ocr_capture.py tests/test_clips.py
+cd frontend && npm run build
+```

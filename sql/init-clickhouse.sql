@@ -95,6 +95,30 @@ ORDER BY (channel_login, session_id, segment_started_at, segment_id)
 -- TTL applies to fresh volumes only; see note on chat_messages above.
 TTL toDateTime(segment_started_at) + INTERVAL 180 DAY DELETE;
 
+-- Stream OCR readings. Each reading is written twice (pending, then with the lookup
+-- agent's outcome); the newer updated_at wins. region and live_checks are JSON.
+CREATE TABLE IF NOT EXISTS twitch_analyze.stream_ocr_readings
+(
+    reading_id String,
+    watch_id String,
+    platform LowCardinality(String),
+    channel_login LowCardinality(String),
+    session_id String,
+    captured_at DateTime64(3, 'UTC'),
+    text String,
+    confidence Float32,
+    region String,
+    agent_status LowCardinality(String),
+    agent_summary String,
+    live_checks String,
+    model LowCardinality(String) DEFAULT '',
+    error String,
+    updated_at DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(updated_at)
+PARTITION BY toYYYYMM(captured_at)
+ORDER BY (channel_login, watch_id, captured_at, reading_id);
+
 -- One row per analyzed VOD; peaks is a JSON array of VodPeak objects.
 CREATE TABLE IF NOT EXISTS twitch_analyze.vod_analyses
 (

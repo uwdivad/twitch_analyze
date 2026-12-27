@@ -18,7 +18,8 @@ const VIEW_OPTIONS: ReadonlyArray<{ value: AppView; label: string }> = [
   { value: 'live', label: 'Live' },
   { value: 'vods', label: 'VODs' },
   { value: 'clips', label: 'Clips' },
-  { value: 'streams', label: 'Streams' }
+  { value: 'streams', label: 'Streams' },
+  { value: 'ocr', label: 'OCR' }
 ];
 
 export function Topbar({ socketState, view, onViewChange, theme, onToggleTheme }: TopbarProps) {
