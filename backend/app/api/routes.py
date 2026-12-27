@@ -64,7 +64,9 @@ from app.models.vod import (
     VodAnalysisResponse,
 )
 from app.models.settings import SettingsResponse, SettingsUpdate
+from app.models.streams import StreamStatusResponse
 from app.services.clips import ClipService
+from app.services.stream_status import StreamStatusService
 from app.services.summaries import SummaryService
 from app.services.vod_analysis import (
     CATCHUP_ERROR_PREFIX,
@@ -74,6 +76,7 @@ from app.services.vod_analysis import (
     VodNotFoundError,
     vod_session_id,
 )
+from app.services.vod_export import VodExportFormat, build_vod_export, export_filename, vod_peaks_csv
 from app.storage.clickhouse import ClickHouseRepository
 from app.storage.realtime import RealtimeHub
 from app.workers.audio_capture import AudioCaptureWorker
@@ -222,6 +225,10 @@ def get_clip_service(request: Request, settings: Settings = Depends(get_settings
         jobs=request.app.state.clip_jobs,
         sources={"twitch": TwitchLiveVodSource(_gql_client_factory(settings))},
     )
+
+
+def get_stream_status_service(request: Request) -> StreamStatusService:
+    return request.app.state.stream_status
 
 
 @router.get("/health")
@@ -442,35 +449,69 @@ async def vod_analysis(
     return VodAnalysisResponse(job=job, analysis=analysis)
 
 
-@router.get("/api/vods/{video_id}/activity", response_model=VodActivity)
-async def vod_activity(
-    video_id: str,
-    bucket_seconds: int | None = Query(default=None, ge=1, le=3600),
-    clickhouse: ClickHouseRepository = Depends(get_clickhouse),
-) -> VodActivity:
+async def _load_vod_analysis_or_404(clickhouse: ClickHouseRepository, video_id: str, what: str) -> VodAnalysis:
     try:
         analysis = await clickhouse.get_vod_analysis(video_id)
     except Exception as exc:
         logger.exception("Failed to load VOD analysis %s from ClickHouse", video_id)
-        raise HTTPException(status_code=503, detail="VOD activity is temporarily unavailable") from exc
+        raise HTTPException(status_code=503, detail=f"{what} is temporarily unavailable") from exc
     if analysis is None:
         raise HTTPException(status_code=404, detail="VOD analysis not found")
+    return analysis
 
+
+async def _load_vod_activity(
+    clickhouse: ClickHouseRepository, analysis: VodAnalysis, bucket_seconds: int | None
+) -> VodActivity:
     duration = max(analysis.duration_seconds, 0)
     bucket = bucket_seconds or analysis.bucket_seconds or 60
     # Keep caller-chosen buckets from producing an unbounded response.
     bucket = max(bucket, math.ceil(duration / MAX_VOD_ACTIVITY_BUCKETS), 1)
     try:
         buckets = await clickhouse.vod_activity(
-            session_id=vod_session_id(video_id),
+            session_id=vod_session_id(analysis.video_id),
             created_at=analysis.video_created_at,
             duration_seconds=duration,
             bucket_seconds=bucket,
         )
     except Exception:
-        logger.exception("Failed to load VOD activity for %s from ClickHouse", video_id)
+        logger.exception("Failed to load VOD activity for %s from ClickHouse", analysis.video_id)
         buckets = []
-    return VodActivity(video_id=video_id, bucket_seconds=bucket, duration_seconds=duration, buckets=buckets)
+    return VodActivity(video_id=analysis.video_id, bucket_seconds=bucket, duration_seconds=duration, buckets=buckets)
+
+
+@router.get("/api/vods/{video_id}/activity", response_model=VodActivity)
+async def vod_activity(
+    video_id: str,
+    bucket_seconds: int | None = Query(default=None, ge=1, le=3600),
+    clickhouse: ClickHouseRepository = Depends(get_clickhouse),
+) -> VodActivity:
+    analysis = await _load_vod_analysis_or_404(clickhouse, video_id, "VOD activity")
+    return await _load_vod_activity(clickhouse, analysis, bucket_seconds)
+
+
+@router.get("/api/vods/{video_id}/export")
+async def export_vod(
+    video_id: str,
+    format: VodExportFormat = Query(default="json"),
+    bucket_seconds: int | None = Query(default=None, ge=1, le=3600),
+    clickhouse: ClickHouseRepository = Depends(get_clickhouse),
+) -> Response:
+    """Download a stored analysis as a JSON bundle (analysis + activity) or a peaks CSV."""
+    analysis = await _load_vod_analysis_or_404(clickhouse, video_id, "VOD export")
+    if format == "csv":
+        content = vod_peaks_csv(analysis)
+        media_type = "text/csv; charset=utf-8"
+    else:
+        activity = await _load_vod_activity(clickhouse, analysis, bucket_seconds)
+        content = build_vod_export(analysis, activity).model_dump_json(indent=2)
+        media_type = "application/json"
+    filename = export_filename(analysis, format)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.post(
@@ -917,6 +958,40 @@ async def delete_ocr_capture(
     _require_capture(manager, capture_id)
     await manager.delete(capture_id)
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------
+# Streamer live status (Twitch / Kick / YouTube)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/api/streams/status",
+    response_model=StreamStatusResponse,
+    dependencies=[Depends(require_feature("enable_stream_status", "Streamer live status"))],
+)
+async def stream_status(
+    name: str = Query(min_length=1, max_length=256),
+    twitch: str | None = Query(default=None, max_length=256),
+    kick: str | None = Query(default=None, max_length=256),
+    youtube: str | None = Query(default=None, max_length=256),
+    settings: Settings = Depends(get_settings),
+    service: StreamStatusService = Depends(get_stream_status_service),
+) -> StreamStatusResponse:
+    """Is `name` live on each platform? Per-platform handles may be overridden.
+
+    One platform failing (blocked, timed out) is reported in its own entry as
+    `state="error"`; only an unusable name is a request error.
+    """
+    overrides = {
+        platform: value.strip()
+        for platform, value in (("twitch", twitch), ("kick", kick), ("youtube", youtube))
+        if value and value.strip()
+    }
+    try:
+        return await service.lookup(name, overrides, settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/api/messages/recent", response_model=list[ChatMessage])

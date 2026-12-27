@@ -18,6 +18,7 @@ const VIEW_OPTIONS: ReadonlyArray<{ value: AppView; label: string }> = [
   { value: 'live', label: 'Live' },
   { value: 'vods', label: 'VODs' },
   { value: 'clips', label: 'Clips' },
+  { value: 'streams', label: 'Streams' },
   { value: 'ocr', label: 'OCR' }
 ];
 

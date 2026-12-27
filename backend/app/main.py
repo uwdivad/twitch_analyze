@@ -14,6 +14,7 @@ from app.core.metrics import CHAT_MESSAGES_INGESTED
 from app.ingestion.manager import IngestionManager
 from app.models.chat import ChatMessage
 from app.services.clips import load_clip_jobs, start_live_clip
+from app.services.stream_status import StreamStatusService
 from app.storage.clickhouse import ClickHouseRepository
 from app.services.ocr_agent import build_lookup_agent
 from app.services.ocr_capture import OcrCaptureManager
@@ -60,6 +61,8 @@ async def lifespan(app: FastAPI):
         logger.warning("Failed to load saved clips from %s", settings.clip_output_dir, exc_info=True)
         app.state.clip_jobs = {}
     app.state.clip_tasks = {}
+    # Shared across requests for its aiohttp session and short per-handle cache.
+    app.state.stream_status = StreamStatusService()
 
     await app.state.kafka.start()
 
@@ -183,6 +186,10 @@ async def lifespan(app: FastAPI):
             await app.state.ocr_kafka.stop()
         except Exception:
             logger.exception("Failed to stop OCR Kafka producer during shutdown")
+        try:
+            await app.state.stream_status.aclose()
+        except Exception:
+            logger.exception("Failed to close the stream status HTTP session during shutdown")
         try:
             await app.state.kafka.stop()
         except Exception:
