@@ -1,7 +1,7 @@
 """VOD chat-peak analysis: fetch -> Kafka -> ClickHouse catch-up -> peak detection -> labels.
 
-The heavy lifting is split into small deterministic helpers (bucket sizing, peak
-detection, heuristic labels) and two services:
+The deterministic math (bucket sizing, peak detection, heuristic labels) lives in
+``app.services.vod_peaks``. This module holds the two services around it:
 
 - ``VodAnalysisService`` drives one VOD through the pipeline and records progress on
   an in-memory ``VodAnalysisJob``. Chat replay comments go through the normal Kafka
@@ -16,13 +16,10 @@ import asyncio
 import inspect
 import json
 import logging
-import math
 import re
-import statistics
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -31,12 +28,25 @@ from openai import OpenAI
 from app.core.config import Settings
 from app.core.metrics import CHAT_MESSAGES_INGESTED
 from app.ingestion.vod_replay import normalize_comment
-from app.models.chat import ChatMessage, TopItem
-from app.models.vod import VodAnalysis, VodAnalysisJob, VodMetadata, VodPeak
+from app.models.chat import ChatMessage
+from app.models.vod import VodAnalysis, VodAnalysisJob, VodMetadata, VodPeak, vod_session_id
+
+# The pure peak math lives in vod_peaks; these names stay importable from here.
+from app.services.vod_peaks import (  # noqa: F401
+    BUCKET_CHOICES,
+    STOPWORDS,
+    PeakCandidate,
+    build_peak_label,
+    choose_bucket_seconds,
+    detect_peaks,
+    format_offset,
+    moving_average,
+    rolling_mad,
+    rolling_median,
+)
 
 logger = logging.getLogger(__name__)
 
-BUCKET_CHOICES: tuple[int, ...] = (5, 10, 15, 30, 60, 120, 300)
 MAX_SAMPLE_MESSAGES = 20
 FLUSH_EVERY_PAGES = 50
 VOD_METRIC_SOURCE = "twitch_vod"
@@ -46,229 +56,9 @@ CATCHUP_ERROR_PREFIX = "ClickHouse consumer did not catch up"
 # A stable stored count is accepted only when it is at least this share of the expected count.
 STABLE_ACCEPT_RATIO = 0.98
 
-STOPWORDS: frozenset[str] = frozenset(
-    {
-        # Chat filler.
-        "lol", "lmao", "lmfao", "rofl", "omg", "bro", "bruh", "haha", "hahaha", "xd", "wtf", "yeah",
-        "yes", "yep", "nah", "nope", "ok", "okay", "guys", "chat", "just", "like", "really", "gonna",
-        "wanna", "dont", "cant", "wont", "didnt", "doesnt", "isnt", "thats", "whats", "its", "im",
-        "ive", "youre", "hes", "shes", "theyre", "got", "get", "going", "one", "now", "yo", "hey",
-        # Common English stopwords.
-        "the", "and", "for", "are", "but", "not", "you", "your", "yours", "all", "any", "can", "had",
-        "her", "was", "our", "out", "has", "have", "him", "his", "how", "man", "new", "old", "see",
-        "two", "way", "who", "did", "let", "put", "say", "she", "too", "use", "that", "this", "with",
-        "from", "they", "them", "then", "than", "there", "their", "what", "when", "where", "which",
-        "will", "would", "could", "should", "been", "being", "were", "into", "onto", "over", "about",
-        "after", "again", "also", "because", "before", "both", "each", "here", "more", "most", "much",
-        "only", "other", "some", "such", "very", "why", "off", "own", "same", "these", "those",
-        "through", "under", "until", "while", "does", "doing", "himself", "herself", "itself",
-        "myself", "ourselves", "themselves", "whom", "whose", "don", "still", "even", "well",
-        "back", "know", "think", "make", "made", "want", "need",
-    }
-)
-
 
 # ---------------------------------------------------------------------------
-# Pure helpers
-# ---------------------------------------------------------------------------
-
-
-def vod_session_id(video_id: str) -> str:
-    return f"vod:{video_id}"
-
-
-def choose_bucket_seconds(duration_seconds: int, max_buckets: int) -> int:
-    """Smallest standard bucket size that keeps the bucket count within ``max_buckets``."""
-    duration = max(int(duration_seconds), 0)
-    limit = max(int(max_buckets), 1)
-    for choice in BUCKET_CHOICES:
-        if math.ceil(duration / choice) <= limit:
-            return choice
-    return BUCKET_CHOICES[-1]
-
-
-@dataclass(frozen=True)
-class PeakCandidate:
-    index: int
-    start_index: int
-    end_index: int  # exclusive
-    peak_count: int
-    baseline: float
-    score: float
-
-
-def moving_average(values: Sequence[float], window: int = 3) -> list[float]:
-    """Centered moving average, truncated at the edges."""
-    half = window // 2
-    n = len(values)
-    out: list[float] = []
-    for i in range(n):
-        chunk = values[max(0, i - half) : min(n, i + half + 1)]
-        out.append(sum(chunk) / len(chunk))
-    return out
-
-
-def rolling_median(values: Sequence[float], window: int) -> list[float]:
-    half = window // 2
-    n = len(values)
-    return [statistics.median(values[max(0, i - half) : min(n, i + half + 1)]) for i in range(n)]
-
-
-def rolling_mad(values: Sequence[float], medians: Sequence[float], window: int) -> list[float]:
-    """Median absolute deviation around the rolling median, same window."""
-    half = window // 2
-    n = len(values)
-    out: list[float] = []
-    for i in range(n):
-        center = medians[i]
-        chunk = values[max(0, i - half) : min(n, i + half + 1)]
-        out.append(statistics.median(abs(value - center) for value in chunk))
-    return out
-
-
-def detect_peaks(
-    counts: Sequence[int],
-    bucket_seconds: int,
-    *,
-    max_peaks: int = 12,
-    min_score: float = 3.0,
-    min_gap_seconds: int = 90,
-    baseline_window_seconds: int = 600,
-) -> list[PeakCandidate]:
-    """Find chat-activity peaks with a robust rolling z-score.
-
-    Returns candidates sorted by bucket index. ``index`` is the raw-count maximum
-    inside the detected extent (the smoothed maximum can sit one bucket off on
-    plateaus produced by the 3-point moving average).
-    """
-    n = len(counts)
-    if n < 5 or max(counts) <= 0 or max_peaks <= 0:
-        return []
-    b = max(int(bucket_seconds), 1)
-
-    smoothed = moving_average([float(value) for value in counts], 3)
-    window = max(15, round(baseline_window_seconds / b)) | 1
-    base = rolling_median(smoothed, window)
-    mad = rolling_mad(smoothed, base, window)
-    z: list[float] = []
-    for i in range(n):
-        sigma = max(1.4826 * mad[i], math.sqrt(max(base[i], 0.0)), 1.0)
-        z.append((smoothed[i] - base[i]) / sigma)
-
-    candidates: list[int] = []
-    for i in range(n):
-        if z[i] < min_score or smoothed[i] < max(3.0, 1.5 * base[i]):
-            continue
-        left_ok = i == 0 or smoothed[i] >= smoothed[i - 1]
-        right_ok = i == n - 1 or smoothed[i] > smoothed[i + 1]
-        if left_ok and right_ok:
-            candidates.append(i)
-
-    gap = max(2, round(min_gap_seconds / b))
-    accepted: list[int] = []
-    for i in sorted(candidates, key=lambda idx: (-z[idx], idx)):
-        if all(abs(i - other) >= gap for other in accepted):
-            accepted.append(i)
-            if len(accepted) >= max_peaks:
-                break
-    accepted.sort()
-    accepted_set = set(accepted)
-
-    max_extent = round(120 / b)
-    results: list[PeakCandidate] = []
-    previous_end = 0
-    for i in accepted:
-        level = base[i] + 0.35 * (smoothed[i] - base[i])
-        # Always include the 3-bucket smoothing footprint i-1..i+1: at coarse buckets
-        # max_extent can be 0, and the smoothed maximum can sit one bucket off the raw
-        # burst. Accepted peaks are >= 2 apart, so the footprint never contains another.
-        start = max(i - 1, 0)
-        while i - start < max_extent and start - 1 >= 0 and start - 1 not in accepted_set and smoothed[start - 1] >= level:
-            start -= 1
-        end = min(i + 2, n)
-        # Stop before the next peak's footprint (end + 1 accepted) too, so the clamp below
-        # cannot strip the next peak of the bucket its raw burst may sit in.
-        while (
-            end - 1 - i < max_extent
-            and end < n
-            and end not in accepted_set
-            and end + 1 not in accepted_set
-            and smoothed[end] >= level
-        ):
-            end += 1
-        start = max(start, previous_end)
-        previous_end = end
-        # Candidate moves to the raw-count argmax of its extent (which contains the
-        # footprint), so peak_seconds points at the actual burst.
-        window_counts = counts[start:end]
-        peak_count = max(window_counts)
-        index = start + list(window_counts).index(peak_count)
-        results.append(
-            PeakCandidate(
-                index=index,
-                start_index=start,
-                end_index=end,
-                peak_count=int(peak_count),
-                baseline=float(base[i]),
-                score=float(z[i]),
-            )
-        )
-    return results
-
-
-def _format_rate(messages_per_second: float) -> str:
-    if messages_per_second < 10:
-        return f"{messages_per_second:.1f} msg/s"
-    return f"{round(messages_per_second)} msg/s"
-
-
-def build_peak_label(
-    top_emotes: Sequence[TopItem],
-    top_tokens: Sequence[TopItem],
-    messages_per_second: float,
-    *,
-    max_terms: int = 2,
-) -> str:
-    """Heuristic label such as ``"KEKW · LUL · 42 msg/s"``."""
-    terms: list[str] = []
-    seen: set[str] = set()
-    for item in top_emotes:
-        if len(terms) >= max_terms:
-            break
-        value = item.value.strip()
-        if item.count >= 2 and value and value.lower() not in seen:
-            terms.append(value)
-            seen.add(value.lower())
-    emote_names = {item.value.strip().lower() for item in top_emotes}
-    for item in top_tokens:
-        if len(terms) >= max_terms:
-            break
-        value = item.value.strip()
-        lowered = value.lower()
-        if len(value) < 3 or lowered.isnumeric() or _is_number(lowered):
-            continue
-        if lowered in STOPWORDS or lowered in emote_names or lowered in seen:
-            continue
-        terms.append(value)
-        seen.add(lowered)
-    return " · ".join([*terms, _format_rate(messages_per_second)])
-
-
-def _is_number(value: str) -> bool:
-    try:
-        float(value)
-    except ValueError:
-        return False
-    return True
-
-
-def format_offset(seconds: int) -> str:
-    seconds = max(int(seconds), 0)
-    return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
-
-
-# ---------------------------------------------------------------------------
-# Collaborator protocols (implemented by WS1 / WS2; tests use fakes)
+# Collaborator protocols (tests use fakes)
 # ---------------------------------------------------------------------------
 
 
@@ -302,6 +92,48 @@ class VodNoPeaksError(Exception):
 
 def _default_normalize(node: dict, video: VodMetadata) -> ChatMessage | None:
     return normalize_comment(node, video)
+
+
+def _sanitized_error(exc: Exception, *, fetching: bool) -> str:
+    """Job/row error text for an unexpected exception."""
+    if fetching and isinstance(exc, RuntimeError):
+        # The GQL client raises RuntimeError with safe, user-meaningful text.
+        return f"Twitch chat replay fetch failed: {str(exc)[:200]}"
+    # Full detail stays in server logs; the job and stored row get a sanitized
+    # error (same precedent as timed transcription jobs).
+    return type(exc).__name__
+
+
+def _analysis_row(
+    video: VodMetadata,
+    *,
+    duration_seconds: int,
+    bucket_seconds: int,
+    message_count: int,
+    unique_chatter_count: int,
+    status: str,
+    error: str = "",
+    peaks: list[VodPeak] | None = None,
+) -> VodAnalysis:
+    """The ``vod_analyses`` row for ``video``, stamped with the current time."""
+    now = datetime.now(UTC)
+    return VodAnalysis(
+        video_id=video.video_id,
+        channel_id=video.channel_id,
+        channel_login=video.channel_login,
+        channel_display_name=video.channel_display_name,
+        title=video.title,
+        video_created_at=video.created_at,
+        duration_seconds=duration_seconds,
+        bucket_seconds=bucket_seconds,
+        message_count=message_count,
+        unique_chatter_count=unique_chatter_count,
+        status=status,
+        error=error,
+        peaks=peaks or [],
+        analyzed_at=now,
+        updated_at=now,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -349,10 +181,13 @@ class VodAnalysisService:
 
     async def run(self, video_id: str, *, skip_fetch: bool = False) -> None:
         """Run the whole pipeline for one VOD. Never raises (except on cancellation)."""
+        # Both are read by the error handlers: without metadata no failed row can be
+        # stored, and GQL errors are only shown to the user while fetching.
         video: VodMetadata | None = None
         fetching = True
         logger.info("VOD analysis for %s started%s", video_id, " (skipping fetch)" if skip_fetch else "")
         try:
+            # Stage 1: metadata, then the chat replay into Kafka (unless it is already there).
             self._update(video_id, status="fetching", detail="Loading VOD metadata", error="")
             async with self._gql_factory() as gql:
                 try:
@@ -366,9 +201,11 @@ class VodAnalysisService:
                     expected = await self._fetch_and_publish(gql, video)
             fetching = False
 
+            # Stage 2: the consumer worker writes the comments to ClickHouse.
             session_id = vod_session_id(video_id)
             stored = await self._wait_for_catchup(video_id, session_id, expected=expected)
 
+            # Stage 3: read the activity back from ClickHouse and store the analysis.
             self._update(video_id, status="analyzing", detail="Detecting chat peaks")
             analysis = await self._analyze(video)
             await self._clickhouse.upsert_vod_analysis(analysis)
@@ -391,14 +228,7 @@ class VodAnalysisService:
             await self._fail(video_id, video, str(exc), message_count=exc.message_count)
         except Exception as exc:
             logger.exception("VOD analysis for %s failed", video_id)
-            if fetching and isinstance(exc, RuntimeError):
-                # The GQL client raises RuntimeError with safe, user-meaningful text.
-                error = f"Twitch chat replay fetch failed: {str(exc)[:200]}"
-            else:
-                # Full detail stays in server logs; the job and stored row get a sanitized
-                # error (same precedent as timed transcription jobs).
-                error = type(exc).__name__
-            await self._fail(video_id, video, error)
+            await self._fail(video_id, video, _sanitized_error(exc, fetching=fetching))
 
     async def _previous_expected_count(self, video_id: str) -> int | None:
         """Expected row count for a skip-fetch re-run: the catch-up failure row's count."""
@@ -427,22 +257,14 @@ class VodAnalysisService:
             # A failed (e.g. forced) re-run must not hide a good stored analysis; the
             # failure is reported through the in-memory job only.
             return
-        now = datetime.now(UTC)
-        failed = VodAnalysis(
-            video_id=video.video_id,
-            channel_id=video.channel_id,
-            channel_login=video.channel_login,
-            channel_display_name=video.channel_display_name,
-            title=video.title,
-            video_created_at=video.created_at,
+        failed = _analysis_row(
+            video,
             duration_seconds=video.duration_seconds,
             bucket_seconds=choose_bucket_seconds(video.duration_seconds, self._settings.vod_max_buckets),
             message_count=message_count,
             unique_chatter_count=0,
             status="failed",
             error=error,
-            analyzed_at=now,
-            updated_at=now,
         )
         try:
             await self._clickhouse.upsert_vod_analysis(failed)
@@ -539,36 +361,13 @@ class VodAnalysisService:
         counts = [item.message_count for item in buckets]
         candidates = detect_peaks(counts, bucket, max_peaks=settings.vod_max_peaks)
 
-        peaks: list[VodPeak] = []
-        for peak_id, candidate in enumerate(candidates, start=1):
-            start_s = candidate.start_index * bucket
-            end_s = candidate.end_index * bucket
-            if duration > 0:
-                end_s = max(min(end_s, duration), start_s + 1)
-            count, _unique, emotes, tokens, samples = await self._clickhouse.vod_peak_context(
-                session_id=session_id,
-                window_start=video.created_at + timedelta(seconds=start_s),
-                window_end=video.created_at + timedelta(seconds=end_s),
-            )
-            mps = candidate.peak_count / bucket
-            peaks.append(
-                VodPeak(
-                    peak_id=peak_id,
-                    start_seconds=start_s,
-                    end_seconds=end_s,
-                    peak_seconds=candidate.index * bucket,
-                    message_count=count,
-                    peak_bucket_count=candidate.peak_count,
-                    messages_per_second=round(mps, 2),
-                    score=round(candidate.score, 2),
-                    baseline=round(candidate.baseline, 2),
-                    top_emotes=list(emotes),
-                    top_tokens=list(tokens),
-                    sample_messages=list(samples)[:MAX_SAMPLE_MESSAGES],
-                    label=build_peak_label(emotes, tokens, mps),
-                )
-            )
+        peaks = [
+            await self._describe_peak(peak_id, candidate, video, bucket=bucket, duration=duration)
+            for peak_id, candidate in enumerate(candidates, start=1)
+        ]
 
+        # Whole-VOD totals come from the same query as a peak's context, with the
+        # top lists and samples cut down to one row.
         total_count, total_unique, *_ = await self._clickhouse.vod_peak_context(
             session_id=session_id,
             window_start=video.created_at,
@@ -577,22 +376,45 @@ class VodAnalysisService:
             token_limit=1,
             sample_limit=1,
         )
-        now = datetime.now(UTC)
-        return VodAnalysis(
-            video_id=video.video_id,
-            channel_id=video.channel_id,
-            channel_login=video.channel_login,
-            channel_display_name=video.channel_display_name,
-            title=video.title,
-            video_created_at=video.created_at,
+        return _analysis_row(
+            video,
             duration_seconds=duration,
             bucket_seconds=bucket,
             message_count=total_count,
             unique_chatter_count=total_unique,
             status="completed",
             peaks=peaks,
-            analyzed_at=now,
-            updated_at=now,
+        )
+
+    async def _describe_peak(
+        self, peak_id: int, candidate: PeakCandidate, video: VodMetadata, *, bucket: int, duration: int
+    ) -> VodPeak:
+        """Turn a bucket-index candidate into a ``VodPeak`` with its chat context."""
+        start_s = candidate.start_index * bucket
+        end_s = candidate.end_index * bucket
+        if duration > 0:
+            # The last bucket can run past the end of the VOD.
+            end_s = max(min(end_s, duration), start_s + 1)
+        count, _unique, emotes, tokens, samples = await self._clickhouse.vod_peak_context(
+            session_id=vod_session_id(video.video_id),
+            window_start=video.created_at + timedelta(seconds=start_s),
+            window_end=video.created_at + timedelta(seconds=end_s),
+        )
+        mps = candidate.peak_count / bucket
+        return VodPeak(
+            peak_id=peak_id,
+            start_seconds=start_s,
+            end_seconds=end_s,
+            peak_seconds=candidate.index * bucket,
+            message_count=count,
+            peak_bucket_count=candidate.peak_count,
+            messages_per_second=round(mps, 2),
+            score=round(candidate.score, 2),
+            baseline=round(candidate.baseline, 2),
+            top_emotes=list(emotes),
+            top_tokens=list(tokens),
+            sample_messages=list(samples)[:MAX_SAMPLE_MESSAGES],
+            label=build_peak_label(emotes, tokens, mps),
         )
 
 

@@ -10,7 +10,6 @@ const READY_FALLBACK_MS = 8000;
 export type VodPlayerHandle = {
   // Returns false (and does nothing) until the player has reported READY.
   seek: (seconds: number) => boolean;
-  getCurrentTime: () => number;
 };
 
 type VodPlayerProps = {
@@ -46,8 +45,7 @@ export const VodPlayer = React.forwardRef<VodPlayerHandle, VodPlayerProps>(funct
         player.seek(Math.max(0, seconds));
         lastTimeRef.current = -1;
         return true;
-      },
-      getCurrentTime: () => playerRef.current?.getCurrentTime() ?? 0
+      }
     }),
     []
   );

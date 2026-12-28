@@ -5,6 +5,18 @@ const backendTarget = process.env.VITE_BACKEND_PROXY_TARGET ?? 'http://localhost
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      output: {
+        // React in its own chunk: it changes far less often than the app code, so
+        // it stays cached across deploys, and it downloads in parallel with the
+        // entry chunk. Views other than Live are split in src/App.tsx.
+        codeSplitting: {
+          groups: [{ name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }]
+        }
+      }
+    }
+  },
   server: {
     port: 5173,
     // Allow HTTPS access through `tailscale serve` (*.ts.net); raw IPs are always allowed.

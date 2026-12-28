@@ -24,7 +24,7 @@ The default Terraform variables target the Compute Engine Free Tier shape:
 - Disk: 30 GB `pd-standard`
 - Networking: ephemeral external IP, no load balancer, no NAT gateway, no Cloud DNS
 
-This is intentionally a near-free experiment. Kafka, Zookeeper, ClickHouse, image builds, and the app all share a 1 GB VM, so startup can be slow and memory pressure is expected. The startup script adds swap to improve survivability.
+This is intentionally a near-free experiment. Kafka (single node, KRaft mode), ClickHouse, image builds, and the app all share a 1 GB VM, so startup can be slow and memory pressure is expected. The startup script adds swap to improve survivability.
 
 ## Prerequisites
 

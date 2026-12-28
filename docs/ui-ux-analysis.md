@@ -1,5 +1,7 @@
 # Twitch Analyze UI/UX Analysis Report
 
+> **Historical document.** This review describes the dashboard as it was before the 2026-07-19 UI/UX overhaul (see `docs/change-log.md`). The single `styles.css` it cites was replaced by `frontend/src/styles/` (`tokens.css`, `base.css`, `components.css`, `layout.css`) plus one stylesheet per feature, and most of the recommendations below were applied then. Keep it as background, not as a description of the current UI.
+
 This document presents a comprehensive analysis of the UI/UX design of the **Twitch Analyze** frontend. It critiques the layout structure, visual hierarchy, element alignment, color scheme, and animations to identify what works well (makes sense) and what needs improvement (doesn't make sense) to achieve a premium, state-of-the-art developer dashboard.
 
 ---

@@ -20,9 +20,10 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from app.ingestion.irc import emote_entry
 from app.ingestion.twitch import parse_twitch_timestamp
 from app.models.chat import ChatMessage
-from app.models.vod import VodMetadata
+from app.models.vod import VodMetadata, vod_session_id
 
 logger = logging.getLogger(__name__)
 
@@ -153,15 +154,7 @@ def normalize_comment(node: dict[str, Any], video: VodMetadata) -> ChatMessage |
             # Fragment ``id`` is "<emoteID>;<position>"; prefer ``emoteID``.
             emote_id = str(emote.get("emoteID") or str(emote.get("id") or "").split(";")[0])
             fragments.append({"type": "emote", "text": text, "emote": {"id": emote_id}})
-            # Same shape as irc.parse_emotes; position is inclusive char range in message_text.
-            emotes.append(
-                {
-                    "type": "emote",
-                    "text": text,
-                    "emote": {"id": emote_id},
-                    "position": {"start": position, "end": position + len(text) - 1},
-                }
-            )
+            emotes.append(emote_entry(emote_id, text, position, position + len(text) - 1))
         else:
             fragments.append({"type": "text", "text": text})
         position += len(text)
@@ -177,7 +170,7 @@ def normalize_comment(node: dict[str, Any], video: VodMetadata) -> ChatMessage |
         channel_id=video.channel_id,
         channel_login=video.channel_login,
         channel_display_name=video.channel_display_name,
-        session_id=f"vod:{video.video_id}",
+        session_id=vod_session_id(video.video_id),
         session_date=video.created_at.date(),
         chatter_user_id=chatter_user_id,
         chatter_login=chatter_login,
@@ -225,6 +218,30 @@ def _max_offset(edges: list[Any]) -> float | None:
         if math.isfinite(offset) and (best is None or offset > best):
             best = offset
     return best
+
+
+def _unseen_nodes(edges: list[Any], previous_ids: set[str]) -> tuple[list[dict[str, Any]], set[str]]:
+    """Comment nodes of one page that were not on the previous page, plus this page's ids."""
+    page_ids: set[str] = set()
+    nodes: list[dict[str, Any]] = []
+    for edge in edges:
+        node = (edge or {}).get("node")
+        if not isinstance(node, dict):
+            continue
+        node_id = node.get("id")
+        if node_id:
+            page_ids.add(node_id)
+            if node_id in previous_ids:
+                continue
+        nodes.append(node)
+    return nodes, page_ids
+
+
+def _last_cursor(edges: list[Any]) -> str | None:
+    return next(
+        (edge.get("cursor") for edge in reversed(edges) if isinstance(edge, dict) and edge.get("cursor")),
+        None,
+    )
 
 
 class TwitchGqlClient:
@@ -306,19 +323,7 @@ class TwitchGqlClient:
                 return
 
             edges = comments.get("edges") or []
-            page_ids: set[str] = set()
-            new_nodes: list[dict[str, Any]] = []
-            for edge in edges:
-                node = (edge or {}).get("node")
-                if not isinstance(node, dict):
-                    continue
-                node_id = node.get("id")
-                if node_id:
-                    page_ids.add(node_id)
-                    if node_id in previous_ids:
-                        continue
-                new_nodes.append(node)
-            previous_ids = page_ids
+            new_nodes, previous_ids = _unseen_nodes(edges, previous_ids)
 
             page_max_offset = _max_offset(edges)
             if page_max_offset is not None and (best_offset is None or page_max_offset > best_offset):
@@ -345,10 +350,7 @@ class TwitchGqlClient:
                 return
 
             has_next = bool((comments.get("pageInfo") or {}).get("hasNextPage"))
-            cursor = next(
-                (edge.get("cursor") for edge in reversed(edges) if isinstance(edge, dict) and edge.get("cursor")),
-                None,
-            )
+            cursor = _last_cursor(edges)
             if not has_next or not cursor:
                 return
             variables = {"videoID": video_id, "cursor": cursor}

@@ -1,3 +1,8 @@
+// Mirrors the backend Pydantic models (backend/app/models, backend/app/api). Keep the
+// field names and shapes in step with them.
+
+// --- Live dashboard: chat, analytics, summaries, transcription ---
+
 export type ChannelInfo = {
   channel_id: string;
   channel_login: string;
@@ -73,6 +78,8 @@ export type TranscriptionJob = {
   detail: string;
 };
 
+// --- App shell ---
+
 export type AppView = 'live' | 'vods' | 'clips' | 'streams' | 'ocr' | 'settings';
 
 export type FeatureFlags = {
@@ -85,6 +92,8 @@ export type FeatureFlags = {
   ocr: boolean;
   stream_status: boolean;
 };
+
+// --- Settings page ---
 
 export type SettingKind = 'string' | 'secret' | 'int' | 'float' | 'bool' | 'select' | 'list';
 
@@ -128,6 +137,8 @@ export type SettingsResponse = {
   ingestion_restarted: boolean;
 };
 
+// --- Streams view ---
+
 export type StreamPlatform = 'twitch' | 'kick' | 'youtube';
 
 export type StreamState = 'live' | 'offline' | 'not_found' | 'error';
@@ -156,6 +167,8 @@ export type StreamStatusResponse = {
   checked_at: string;
   platforms: PlatformStatus[];
 };
+
+// --- Clips ---
 
 export type ClipPlatform = 'twitch';
 
@@ -189,6 +202,8 @@ export type ClipJob = {
   detail: string;
   error: string;
 };
+
+// --- OCR ---
 
 // Stream OCR watches (see backend app/models/ocr.py).
 
@@ -382,6 +397,8 @@ export type OcrCaptureAnalysis = {
 
 export type OcrCapturePreview = { region: OcrPreview; gate_checked: boolean; match_id: string };
 
+// --- VOD analysis ---
+
 export type VodJobStatus = 'queued' | 'fetching' | 'ingesting' | 'analyzing' | 'completed' | 'failed';
 
 export type VodAnalysisJob = {
@@ -452,6 +469,8 @@ export type VodActivity = {
   duration_seconds: number;
   buckets: VodActivityBucket[];
 };
+
+// --- Live feed stream (SSE) ---
 
 export type SocketState = 'connecting' | 'live' | 'offline';
 

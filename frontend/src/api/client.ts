@@ -82,7 +82,19 @@ export async function readError(response: Response): Promise<HttpError> {
   return new HttpError(response.status, message);
 }
 
-async function requestJson<T>(path: string, init: RequestInit, timeoutMs: number): Promise<T> {
+function isTimeout(err: unknown): boolean {
+  return err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
+}
+
+// The one place that talks to the backend: adds the API key and the timeout,
+// and turns a non-2xx response into HttpError and an abort into
+// RequestTimeoutError. Use it directly when the response is not JSON (a blob, or
+// no body); otherwise use getJson / postJson / putJson.
+export async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<Response> {
   try {
     const apiKey = readApiKey();
     const headers = new Headers(init.headers);
@@ -97,13 +109,36 @@ async function requestJson<T>(path: string, init: RequestInit, timeoutMs: number
     if (!response.ok) {
       throw await readError(response);
     }
-    return (await response.json()) as T;
+    return response;
   } catch (err) {
-    if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    if (isTimeout(err)) {
       throw new RequestTimeoutError();
     }
     throw err;
   }
+}
+
+async function requestJson<T>(path: string, init: RequestInit, timeoutMs: number): Promise<T> {
+  const response = await apiFetch(path, init, timeoutMs);
+  try {
+    return (await response.json()) as T;
+  } catch (err) {
+    // The timeout also covers reading the body.
+    if (isTimeout(err)) {
+      throw new RequestTimeoutError();
+    }
+    throw err;
+  }
+}
+
+function jsonBody(method: 'POST' | 'PUT', body: unknown): RequestInit {
+  return {
+    method,
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  };
 }
 
 export async function getJson<T>(path: string): Promise<T> {
@@ -111,31 +146,11 @@ export async function getJson<T>(path: string): Promise<T> {
 }
 
 export async function postJson<T>(path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
-  return requestJson<T>(
-    path,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body)
-    },
-    timeoutMs
-  );
+  return requestJson<T>(path, jsonBody('POST', body), timeoutMs);
 }
 
 export async function putJson<T>(path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
-  return requestJson<T>(
-    path,
-    {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body)
-    },
-    timeoutMs
-  );
+  return requestJson<T>(path, jsonBody('PUT', body), timeoutMs);
 }
 
 function channelQuery(channel: string): string {

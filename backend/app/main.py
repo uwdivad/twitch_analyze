@@ -27,6 +27,20 @@ configure_logging(get_settings(), "api")
 logger = logging.getLogger(__name__)
 
 
+async def _cancel_job_tasks(tasks: dict[str, asyncio.Task], label: str) -> None:
+    """Cancel every background job task of one kind, then wait for each to finish."""
+    pending = list(tasks.values())
+    for task in pending:
+        task.cancel()
+    for task in pending:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("%s task raised during shutdown", label)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -142,36 +156,9 @@ async def lifespan(app: FastAPI):
             await app.state.ingestion.stop()
         except Exception:
             logger.exception("Failed to stop Twitch ingestion during shutdown")
-        transcription_tasks = list(app.state.transcription_tasks.values())
-        for transcription_task in transcription_tasks:
-            transcription_task.cancel()
-        for transcription_task in transcription_tasks:
-            try:
-                await transcription_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("Transcription task raised during shutdown")
-        vod_tasks = list(app.state.vod_tasks.values())
-        for vod_task in vod_tasks:
-            vod_task.cancel()
-        for vod_task in vod_tasks:
-            try:
-                await vod_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("VOD analysis task raised during shutdown")
-        clip_tasks = list(app.state.clip_tasks.values())
-        for clip_task in clip_tasks:
-            clip_task.cancel()
-        for clip_task in clip_tasks:
-            try:
-                await clip_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("Clip task raised during shutdown")
+        await _cancel_job_tasks(app.state.transcription_tasks, "Transcription")
+        await _cancel_job_tasks(app.state.vod_tasks, "VOD analysis")
+        await _cancel_job_tasks(app.state.clip_tasks, "Clip")
         try:
             if app.state.ocr_captures is not None:
                 await app.state.ocr_captures.stop()

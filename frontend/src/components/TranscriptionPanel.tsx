@@ -13,7 +13,8 @@ type TranscriptionPanelProps = {
 
 const DURATION_OPTIONS = [5, 10, 15, 30, 60];
 
-export function TranscriptionPanel({
+// Memoized: App re-renders on every live-message flush and these props rarely change.
+export const TranscriptionPanel = React.memo(function TranscriptionPanel({
   defaultChannel,
   job,
   isStarting,
@@ -111,7 +112,7 @@ export function TranscriptionPanel({
       )}
     </section>
   );
-}
+});
 
 function statusText(job: TranscriptionJob): string {
   if (job.status === 'running') {

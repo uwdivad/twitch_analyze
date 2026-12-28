@@ -21,6 +21,7 @@ __all__ = [
     "last_line",
     "resolve_stream_url",
     "run_tool",
+    "stderr_detail",
 ]
 
 STDERR_TAIL_LINES = 30
@@ -62,6 +63,7 @@ def run_tool(args: list[str], timeout_seconds: float, *, tool: str) -> subproces
 
 
 def stderr_detail(completed: subprocess.CompletedProcess[bytes], tool: str) -> str:
+    """Last non-empty stderr line of a finished tool, or its exit code."""
     errors = deque(completed.stderr.decode("utf-8", errors="replace").splitlines(), maxlen=STDERR_TAIL_LINES)
     return last_line(errors) or f"{tool} exited with {completed.returncode}"
 

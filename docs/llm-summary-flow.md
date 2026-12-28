@@ -40,7 +40,7 @@ Request body:
 Backend route:
 
 ```text
-backend/app/api/routes.py
+backend/app/api/routes/chat_summaries.py
 ```
 
 The route calls:
@@ -194,7 +194,8 @@ The dashboard component loads summaries when a channel is selected.
 
 Relevant frontend files:
 
-- `frontend/src/App.tsx`
+- `frontend/src/features/live/useLiveDashboard.ts` (loads summaries with the dashboard, calls generate)
+- `frontend/src/features/live/LiveView.tsx`
 - `frontend/src/api/client.ts`
 - `frontend/src/components/SummaryPanel.tsx`
 - `frontend/src/types.ts`

@@ -2,7 +2,8 @@ import React from 'react';
 
 import type { PlatformStatus, StreamPlatform } from '../../types';
 import { formatTime } from '../../utils/format';
-import { PLATFORMS, PlatformCard } from './PlatformCard';
+import { PlatformCard } from './PlatformCard';
+import { PLATFORMS } from './platforms';
 import { StreamSearchForm } from './StreamSearchForm';
 import { POLL_INTERVAL_MS, useStreamStatus } from './useStreamStatus';
 import './streams.css';
@@ -16,7 +17,8 @@ type StreamsViewProps = {
 export const StreamsView = React.memo(function StreamsView({ enabled }: StreamsViewProps) {
   const streams = useStreamStatus();
   const { query, response } = streams;
-  const initialName = React.useMemo(() => query?.name ?? '', [query?.name]);
+  // Also the form's key: a restored or cleared lookup remounts it with the right text.
+  const initialName = query?.name ?? '';
 
   const byPlatform = React.useMemo(() => {
     const map = new Map<StreamPlatform, PlatformStatus>();

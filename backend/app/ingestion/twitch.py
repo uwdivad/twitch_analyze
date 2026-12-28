@@ -1,3 +1,10 @@
+"""Twitch EventSub (WebSocket) chat ingestion, plus helpers shared with the IRC client.
+
+Used when ``TWITCH_INGESTION_MODE`` is not ``irc``; needs an app client id and a user
+token. ``channel.chat.message`` notifications are normalized into ``ChatMessage`` with
+the whole EventSub payload kept in ``raw_event``.
+"""
+
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
@@ -26,6 +33,8 @@ def parse_twitch_timestamp(value: str | None) -> datetime:
 
 
 class DailySessionResolver:
+    """Live chat has no stream id, so a session is one channel on one UTC day."""
+
     def session_for(self, channel_id: str, event_ts: datetime) -> tuple[str, date]:
         session_date = event_ts.date()
         return f"{channel_id}:{session_date.isoformat()}", session_date

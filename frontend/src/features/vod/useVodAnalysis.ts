@@ -3,6 +3,8 @@ import React from 'react';
 import { HttpError, RequestTimeoutError } from '../../api/client';
 import { analyzeVod, labelVodPeaks, loadRecentVods, loadVod, loadVodActivity } from '../../api/vods';
 import type { VodActivity, VodAnalysis, VodAnalysisJob, VodAnalysisResponse, VodJobStatus } from '../../types';
+import { errorMessage } from '../shared/errors';
+import { readStorage, writeStorage } from '../shared/storage';
 
 const POLL_INTERVAL_MS = 3000;
 const MAX_POLL_FAILURES = 5;
@@ -17,28 +19,12 @@ export function isActiveVodStatus(status: string | null | undefined): boolean {
   return !!status && ACTIVE_STATUSES.has(status as VodJobStatus);
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback;
-}
-
 function readStoredVideoId(): string | null {
-  try {
-    return window.sessionStorage.getItem(STORAGE_KEY);
-  } catch {
-    return null;
-  }
+  return readStorage('session', STORAGE_KEY);
 }
 
 function writeStoredVideoId(videoId: string | null): void {
-  try {
-    if (videoId) {
-      window.sessionStorage.setItem(STORAGE_KEY, videoId);
-    } else {
-      window.sessionStorage.removeItem(STORAGE_KEY);
-    }
-  } catch {
-    // Storage can be unavailable (private mode, blocked site data); persistence is a convenience.
-  }
+  writeStorage('session', STORAGE_KEY, videoId || null);
 }
 
 export type UseVodAnalysis = {
@@ -198,13 +184,85 @@ export function useVodAnalysis(): UseVodAnalysis {
     }
   }, [isLabeling, open, refreshRecent, videoId]);
 
-  // Poll the job while it is active. Keyed on id + status (not the whole job
-  // object) so progress updates do not restart the loop. Each poll is scheduled
-  // only after the previous request settles, so requests never overlap and
-  // progress can never arrive out of order.
   const jobVideoId = job?.video_id ?? null;
   const jobStatus = job?.status ?? null;
+  useJobPolling(jobVideoId, jobStatus, currentVideoRef, { setJob, setAnalysis, setError });
 
+  // Refresh the recent list whenever a job reaches a terminal state.
+  const previousJobStatus = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const previous = previousJobStatus.current;
+    previousJobStatus.current = jobStatus;
+    if (isActiveVodStatus(previous) && (jobStatus === 'completed' || jobStatus === 'failed')) {
+      void refreshRecent();
+    }
+  }, [jobStatus, refreshRecent]);
+
+  // Fetch the histogram once the analysis is complete, and again whenever the
+  // bucket size changes or the analysis is re-run (updated_at moves).
+  const analysisStatus = analysis?.status ?? null;
+  const analysisUpdatedAt = analysis?.updated_at ?? null;
+
+  React.useEffect(() => {
+    if (!videoId || analysisStatus !== 'completed') {
+      return;
+    }
+
+    let disposed = false;
+    loadVodActivity(videoId, bucketSeconds)
+      .then((result) => {
+        if (!disposed) {
+          setActivity(result);
+        }
+      })
+      .catch((err) => {
+        if (!disposed) {
+          setError(errorMessage(err, 'Failed to load chat activity'));
+        }
+      });
+
+    return () => {
+      disposed = true;
+    };
+  }, [videoId, analysisStatus, analysisUpdatedAt, bucketSeconds]);
+
+  return {
+    job,
+    analysis,
+    activity,
+    recent,
+    isStarting,
+    isLabeling,
+    error,
+    bucketSeconds,
+    analyze,
+    label,
+    open,
+    setBucketSeconds
+  };
+}
+
+type JobPollingSetters = {
+  setJob: React.Dispatch<React.SetStateAction<VodAnalysisJob | null>>;
+  setAnalysis: React.Dispatch<React.SetStateAction<VodAnalysis | null>>;
+  setError: React.Dispatch<React.SetStateAction<string>>;
+};
+
+// Polls the job while it is active. Keyed on id + status (not the whole job
+// object) so progress updates do not restart the loop. Each poll is scheduled
+// only after the previous request settles, so requests never overlap and
+// progress can never arrive out of order.
+//
+// Unlike the shared usePollWhile loop, a failure here ends up on the job itself
+// (status "failed"), a 404 ends the loop at once, and every other failed poll
+// shows an error while the loop keeps trying.
+function useJobPolling(
+  jobVideoId: string | null,
+  jobStatus: string | null,
+  // The VOD on screen; an answer for any other one is dropped.
+  currentVideoRef: React.RefObject<string | null>,
+  { setJob, setAnalysis, setError }: JobPollingSetters
+): void {
   React.useEffect(() => {
     if (!jobVideoId || !isActiveVodStatus(jobStatus)) {
       return;
@@ -259,58 +317,7 @@ export function useVodAnalysis(): UseVodAnalysis {
         window.clearTimeout(timer);
       }
     };
+    // The setters and the ref are stable; only the job identity restarts the loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobVideoId, jobStatus]);
-
-  // Refresh the recent list whenever a job reaches a terminal state.
-  const previousJobStatus = React.useRef<string | null>(null);
-  React.useEffect(() => {
-    const previous = previousJobStatus.current;
-    previousJobStatus.current = jobStatus;
-    if (isActiveVodStatus(previous) && (jobStatus === 'completed' || jobStatus === 'failed')) {
-      void refreshRecent();
-    }
-  }, [jobStatus, refreshRecent]);
-
-  // Fetch the histogram once the analysis is complete, and again whenever the
-  // bucket size changes or the analysis is re-run (updated_at moves).
-  const analysisStatus = analysis?.status ?? null;
-  const analysisUpdatedAt = analysis?.updated_at ?? null;
-
-  React.useEffect(() => {
-    if (!videoId || analysisStatus !== 'completed') {
-      return;
-    }
-
-    let disposed = false;
-    loadVodActivity(videoId, bucketSeconds)
-      .then((result) => {
-        if (!disposed) {
-          setActivity(result);
-        }
-      })
-      .catch((err) => {
-        if (!disposed) {
-          setError(errorMessage(err, 'Failed to load chat activity'));
-        }
-      });
-
-    return () => {
-      disposed = true;
-    };
-  }, [videoId, analysisStatus, analysisUpdatedAt, bucketSeconds]);
-
-  return {
-    job,
-    analysis,
-    activity,
-    recent,
-    isStarting,
-    isLabeling,
-    error,
-    bucketSeconds,
-    analyze,
-    label,
-    open,
-    setBucketSeconds
-  };
 }

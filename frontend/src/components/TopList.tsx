@@ -1,3 +1,5 @@
+import React from 'react';
+
 import type { TopItem } from '../types';
 
 type TopListProps = {
@@ -5,7 +7,8 @@ type TopListProps = {
   items: TopItem[];
 };
 
-export function TopList({ title, items }: TopListProps) {
+// Memoized: App re-renders on every live-message flush; the list only changes when its items do.
+export const TopList = React.memo(function TopList({ title, items }: TopListProps) {
   return (
     <div className="card list-panel">
       <div className="card-heading">
@@ -29,4 +32,4 @@ export function TopList({ title, items }: TopListProps) {
       </div>
     </div>
   );
-}
+});

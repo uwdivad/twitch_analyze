@@ -1,8 +1,13 @@
 import React from 'react';
 import { ChevronDown, Sparkles } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
 
 import type { ChatSummary } from '../types';
+
+// react-markdown is about 115 kB and only needed once a summary is on screen, so
+// it is its own chunk. App preloads it when the browser is idle; until it has
+// loaded, a summary shows as plain text.
+export const preloadSummaryMarkdown = () => import('react-markdown');
+const ReactMarkdown = React.lazy(preloadSummaryMarkdown);
 
 const SUMMARY_WINDOWS = [
   { label: '15m', minutes: 15 },
@@ -41,7 +46,9 @@ function formatSpikeTime(value: string): string {
   }).format(new Date(value));
 }
 
-export function SummaryPanel({ activeChannel, summaries, isLoading, error, onGenerate }: SummaryPanelProps) {
+// Memoized: App re-renders on every live-message flush, and re-rendering here would
+// re-parse every summary's Markdown.
+export const SummaryPanel = React.memo(function SummaryPanel({ activeChannel, summaries, isLoading, error, onGenerate }: SummaryPanelProps) {
   const [windowMinutes, setWindowMinutes] = React.useState(60);
   const [collapsed, setCollapsed] = React.useState(true);
 
@@ -142,7 +149,9 @@ export function SummaryPanel({ activeChannel, summaries, isLoading, error, onGen
                     </div>
                   ) : null}
                   <div className="summary-markdown">
-                    <ReactMarkdown>{summary.summary_text}</ReactMarkdown>
+                    <React.Suspense fallback={<p>{summary.summary_text}</p>}>
+                      <ReactMarkdown>{summary.summary_text}</ReactMarkdown>
+                    </React.Suspense>
                   </div>
                 </article>
               ))
@@ -152,4 +161,4 @@ export function SummaryPanel({ activeChannel, summaries, isLoading, error, onGen
       )}
     </section>
   );
-}
+});

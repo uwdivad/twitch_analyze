@@ -73,6 +73,29 @@ export function incrementTopItemsByCounts(current: TopItem[], counts: Map<string
     .slice(0, 10);
 }
 
+// Per-chatter and per-emote message counts for a batch, in the shape
+// incrementTopItemsByCounts() takes.
+export function countChattersAndEmotes(messages: ChatMessage[]): {
+  chatterCounts: Map<string, number>;
+  emoteCounts: Map<string, number>;
+} {
+  const chatterCounts = new Map<string, number>();
+  const emoteCounts = new Map<string, number>();
+  for (const message of messages) {
+    const chatter = message.chatter_login || message.chatter_display_name;
+    if (chatter) {
+      chatterCounts.set(chatter, (chatterCounts.get(chatter) ?? 0) + 1);
+    }
+    for (const emote of message.emotes) {
+      const label = String(emote.text ?? '');
+      if (label) {
+        emoteCounts.set(label, (emoteCounts.get(label) ?? 0) + 1);
+      }
+    }
+  }
+  return { chatterCounts, emoteCounts };
+}
+
 export function buildTopChattersFromMessages(messages: ChatMessage[]): TopItem[] {
   return messages.reduce<TopItem[]>(
     (current, message) => incrementTopItems(current, message.chatter_login || message.chatter_display_name),

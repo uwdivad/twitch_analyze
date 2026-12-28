@@ -1,10 +1,17 @@
 """Is a channel live right now? One ``LiveStatusSource`` per streaming platform.
 
-Used by the OCR lookup agent. Every source answers with a ``LiveStatus`` and never
-raises: a failed lookup comes back with ``error`` set, so one blocked platform cannot
-fail the whole agent run. Handles arrive from an LLM reading untrusted on-screen text,
-so each source validates them against the platform's handle syntax before building a
-URL or query.
+Used by the OCR lookup agent (``app/services/ocr_agent.py``) and by OCR feed captures
+(``app/services/ocr_capture.py``). A source can ``check`` one handle and ``search`` for
+a name. Every source answers with a ``LiveStatus`` and never raises: a failed lookup
+comes back with ``error`` set, so one blocked platform cannot fail the whole agent run.
+Handles arrive from an LLM, or straight from OCR, reading untrusted on-screen text, so
+each ``check`` validates them against the platform's handle syntax (``clean_handle``)
+before building a URL or query.
+
+Not to be confused with ``app/services/stream_status.py``, which answers the same
+question for the Streams dashboard: one name looked up on all three platforms at once,
+with a short cache, its own models (``app/models/streams.py``) and no search. The two
+are kept separate on purpose.
 
 None of these endpoints is an official "is live" API:
 
@@ -311,19 +318,15 @@ def _unescape_json_string(value: str) -> str:
         return value
 
 
-def _html_unescape(value: str) -> str:
-    return html.unescape(value)
-
-
 def youtube_status_from_html(html_text: str, handle: str) -> LiveStatus:
     """Read the channel ``/live`` page: it is the watch page of the live video when the
     channel is live, and the plain channel page otherwise."""
     canonical = _YT_CANONICAL_RE.search(html_text)
-    canonical_url = _html_unescape(canonical.group(1)) if canonical else ""
+    canonical_url = html.unescape(canonical.group(1)) if canonical else ""
     is_watch_page = "/watch?v=" in canonical_url
     is_live = is_watch_page and '"isLiveNow":true' in html_text
     title_match = _YT_TITLE_RE.search(html_text)
-    page_title = _html_unescape(title_match.group(1)) if title_match else ""
+    page_title = html.unescape(title_match.group(1)) if title_match else ""
     page_title = page_title.removesuffix(" - YouTube").strip()
     owner = _YT_OWNER_RE.search(html_text)
     display_name = _unescape_json_string(owner.group(1)) if owner else ("" if is_watch_page else page_title)

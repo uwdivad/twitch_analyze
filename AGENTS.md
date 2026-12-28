@@ -2,21 +2,33 @@
 
 ## Project Structure & Module Organization
 
-This repository is a Twitch chat analytics stack. Backend code lives in `backend/app`, with API routes under `backend/app/api`, ingestion clients under `backend/app/ingestion`, storage integrations under `backend/app/storage`, and background consumers under `backend/app/workers`. Backend tests live in `backend/tests`.
+This repository is a Twitch chat analytics stack. Backend code lives in `backend/app`:
 
-Frontend code lives in `frontend/src`, with reusable UI in `frontend/src/components`, API calls in `frontend/src/api`, hooks in `frontend/src/hooks`, and shared types/utilities in `frontend/src/types.ts` and `frontend/src/utils`.
+- `api/routes/`: the HTTP API, one module per feature plus `deps.py` for shared dependencies. `__init__.py` combines the routers and re-exports the route functions.
+- `ingestion/`: clients for outside sources (Twitch IRC and EventSub, VOD chat replay, HLS playlists, streamlink/ffmpeg helpers, live-status lookups).
+- `services/`: feature logic (summaries, VOD analysis, clips, stream status, OCR watches and captures).
+- `storage/`: Kafka producers, the ClickHouse repository and its schema constants, and the in-memory realtime hub.
+- `workers/`: standalone Kafka consumer processes and the audio capture worker.
+- `models/`: Pydantic models shared by the layers above.
+- `core/`: settings, the Settings-page catalog, logging and metrics.
 
-Infrastructure and operations files are in `docker-compose.yml`, `monitoring/`, `k8s/local/`, `sql/`, and `scripts/`. Project notes and change history are in `docs/`.
+Backend tests live in `backend/tests`.
+
+Frontend code lives in `frontend/src`: the app shell in `App.tsx`, one folder per view under `features/` (`live`, `vod`, `clips`, `streams`, `ocr`, `settings`), reusable UI in `components`, API calls in `api`, hooks in `hooks`, design tokens and global styles in `styles`, and shared types/utilities in `types.ts` and `utils`.
+
+Infrastructure and operations files are in `docker-compose.yml`, `monitoring/`, `k8s/local/`, `infra/`, `sql/`, and `scripts/`. Project notes and change history are in `docs/`. `CLAUDE.md` has the detailed module-by-module architecture.
 
 ## Build, Test, and Development Commands
 
 - `docker compose up --build`: starts the full local stack.
 - `.venv/bin/python scripts/start.py infra`: starts Kafka, ClickHouse, and Kafka Console.
-- `.venv/bin/python scripts/start.py all`: starts infra, backend, worker, and frontend.
+- `.venv/bin/python scripts/start.py all`: starts infra, backend, the ClickHouse worker, the OCR worker, and frontend.
 - `cd backend && PYTHONPATH=. pytest`: runs backend tests.
 - `cd frontend && npm run dev`: starts Vite locally.
 - `cd frontend && npm run build`: type-checks and builds the frontend.
 - `docker compose config --quiet`: validates Compose syntax.
+
+On Windows use `.venv\Scripts\python.exe` in place of `.venv/bin/python`, and run the backend tests from PowerShell with `cd backend; $env:PYTHONPATH='.'; ..\.venv\Scripts\python.exe -m pytest`.
 
 Kafka Console is available at `http://localhost:8080`; the main topic is `twitch.chat.messages`.
 
@@ -38,4 +50,4 @@ Pull requests should include a concise description, verification commands run, l
 
 ## Security & Configuration Tips
 
-Copy `.env.example` to `.env` for local setup. Do not commit real Twitch credentials, access tokens, generated secrets, or local data volumes. Document notable behavior changes in `docs/change-log.md`.
+Copy `.env.example` to `.env` for local setup. Do not commit real Twitch credentials, access tokens, generated secrets, or local data volumes. Every new setting needs an entry in `backend/app/core/runtime_settings.py` (or `ENV_ONLY_SETTINGS`) and in `.env.example`. Document notable behavior changes in `docs/change-log.md`.

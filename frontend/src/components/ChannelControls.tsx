@@ -34,7 +34,8 @@ function LastUpdated({ lastUpdatedAt }: { lastUpdatedAt: number | null }) {
   return <span className="controls-updated">Updated {formatSecondsAgo(Date.now() - lastUpdatedAt)}</span>;
 }
 
-export function ChannelControls({
+// Memoized: App re-renders on every live-message flush and these props rarely change.
+export const ChannelControls = React.memo(function ChannelControls({
   channels,
   selectedChannel,
   volumeWindowMinutes,
@@ -123,4 +124,4 @@ export function ChannelControls({
       </div>
     </section>
   );
-}
+});
