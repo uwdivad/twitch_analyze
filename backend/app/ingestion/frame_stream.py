@@ -17,9 +17,9 @@ import asyncio
 import io
 import struct
 import subprocess
-from typing import IO, Protocol
+from typing import IO, Any, Protocol
 
-from app.ingestion.frame_grab import crop_filter
+from app.ingestion.frame_grab import crop_filter, live_input_args
 from app.ingestion.media_tools import ToolFailure, kill
 from app.models.ocr import OcrRegion
 
@@ -63,14 +63,19 @@ def within(inner: OcrRegion, outer: OcrRegion) -> Box:
     return ((inner.x - outer.x) / outer.w, (inner.y - outer.y) / outer.h, inner.w / outer.w, inner.h / outer.h)
 
 
-def crop_image(image: bytes, box: Box) -> bytes:
-    """Blocking: the part of an encoded image inside ``box``, as PNG bytes."""
+def _decode_rgb(image: bytes) -> Any:
+    """Blocking: an encoded image as an RGB Pillow image. Pillow is imported on first use."""
     try:
         from PIL import Image
     except ImportError as exc:
         raise ToolFailure("Pillow is not installed on the backend host") from exc
     with Image.open(io.BytesIO(image)) as opened:
-        picture = opened.convert("RGB")
+        return opened.convert("RGB")
+
+
+def crop_image(image: bytes, box: Box) -> bytes:
+    """Blocking: the part of an encoded image inside ``box``, as PNG bytes."""
+    picture = _decode_rgb(image)
     width, height = picture.size
     x, y, w, h = box
     left, top = max(0, round(x * width)), max(0, round(y * height))
@@ -82,29 +87,14 @@ def crop_image(image: bytes, box: Box) -> bytes:
 
 def to_jpeg(image: bytes) -> bytes:
     """Blocking: an encoded image as a JPEG, small enough to send to the dashboard every second."""
-    try:
-        from PIL import Image
-    except ImportError as exc:
-        raise ToolFailure("Pillow is not installed on the backend host") from exc
-    with Image.open(io.BytesIO(image)) as opened:
-        picture = opened.convert("RGB")
     buffer = io.BytesIO()
-    picture.save(buffer, "JPEG", quality=80)
+    _decode_rgb(image).save(buffer, "JPEG", quality=80)
     return buffer.getvalue()
 
 
 def build_stream_command(stream_url: str, region: OcrRegion, interval_seconds: int) -> list[str]:
     return [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        # Start at the newest segment of the live playlist instead of 3 back.
-        "-live_start_index",
-        "-1",
-        "-i",
-        stream_url,
+        *live_input_args(stream_url),
         "-an",
         "-vf",
         f"fps=1/{max(1, int(interval_seconds))},{crop_filter(region)}",

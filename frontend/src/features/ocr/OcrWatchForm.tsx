@@ -1,8 +1,11 @@
 import React from 'react';
 
-import { grabSnapshot, previewRegion, type NewWatch } from '../../api/ocr';
+import { previewRegion, type NewWatch } from '../../api/ocr';
 import type { OcrPreview, OcrRegion } from '../../types';
+import { errorMessage } from '../shared/errors';
+import { ChannelGrabRow, FormError, TestReadResult } from './OcrFormParts';
 import { RegionPicker } from './RegionPicker';
+import { useFrameGrab } from './useFrameGrab';
 
 type OcrWatchFormProps = {
   initialChannel: string;
@@ -13,35 +16,21 @@ type OcrWatchFormProps = {
 
 const DEFAULT_INTERVAL_SECONDS = 10;
 
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback;
-}
-
 export function OcrWatchForm({ initialChannel, canWatch, isStarting, onCreate }: OcrWatchFormProps) {
   const [channel, setChannel] = React.useState(initialChannel);
-  const [frameUrl, setFrameUrl] = React.useState('');
+  const frame = useFrameGrab();
   // The channel the current frame belongs to: a region only makes sense for that stream.
   const [frameChannel, setFrameChannel] = React.useState('');
   const [region, setRegion] = React.useState<OcrRegion | null>(null);
   const [interval, setIntervalSeconds] = React.useState(String(DEFAULT_INTERVAL_SECONDS));
   const [hint, setHint] = React.useState('');
   const [preview, setPreview] = React.useState<OcrPreview | null>(null);
-  const [isGrabbing, setIsGrabbing] = React.useState(false);
   const [isTesting, setIsTesting] = React.useState(false);
   const [error, setError] = React.useState('');
-  const channelId = React.useId();
   const intervalId = React.useId();
   const hintId = React.useId();
 
-  // Object URLs hold the image in memory until revoked.
-  React.useEffect(() => {
-    return () => {
-      if (frameUrl) {
-        URL.revokeObjectURL(frameUrl);
-      }
-    };
-  }, [frameUrl]);
-
+  const { frameUrl, isGrabbing } = frame;
   const trimmed = channel.trim();
   const intervalSeconds = Number(interval);
   const intervalValid = Number.isInteger(intervalSeconds) && intervalSeconds >= 2 && intervalSeconds <= 3600;
@@ -54,11 +43,9 @@ export function OcrWatchForm({ initialChannel, canWatch, isStarting, onCreate }:
     if (!canGrab) {
       return;
     }
-    setIsGrabbing(true);
     setError('');
     try {
-      const blob = await grabSnapshot(trimmed);
-      setFrameUrl(URL.createObjectURL(blob));
+      await frame.grab(trimmed);
       if (frameChannel !== trimmed) {
         setRegion(null);
         setPreview(null);
@@ -66,8 +53,6 @@ export function OcrWatchForm({ initialChannel, canWatch, isStarting, onCreate }:
       setFrameChannel(trimmed);
     } catch (err) {
       setError(errorMessage(err, 'Failed to grab a frame'));
-    } finally {
-      setIsGrabbing(false);
     }
   };
 
@@ -104,36 +89,16 @@ export function OcrWatchForm({ initialChannel, canWatch, isStarting, onCreate }:
 
   return (
     <form className="ocr-form card" onSubmit={handleSubmit}>
-      <div className="ocr-form-row">
-        <label className="ocr-field ocr-field-grow" htmlFor={channelId}>
-          <span className="ocr-label">Twitch channel</span>
-          <input
-            id={channelId}
-            className="field"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="channel name or https://www.twitch.tv/channel"
-            value={channel}
-            onChange={(event) => setChannel(event.target.value)}
-          />
-        </label>
-        <button
-          type="button"
-          className={`btn${isGrabbing ? ' is-busy' : ''}`}
-          onClick={handleGrab}
-          disabled={!canGrab}
-          aria-busy={isGrabbing}
-        >
-          {isGrabbing ? 'Grabbing…' : frameUrl ? 'Grab a new frame' : 'Grab frame'}
-        </button>
-      </div>
+      <ChannelGrabRow
+        channel={channel}
+        onChannelChange={setChannel}
+        hasFrame={frameUrl !== ''}
+        isGrabbing={isGrabbing}
+        canGrab={canGrab}
+        onGrab={handleGrab}
+      />
 
-      {error ? (
-        <div className="ocr-error" role="alert">
-          {error}
-        </div>
-      ) : null}
+      <FormError message={error} />
 
       {frameUrl ? (
         <>
@@ -192,14 +157,7 @@ export function OcrWatchForm({ initialChannel, canWatch, isStarting, onCreate }:
 
           {preview ? (
             <div className="ocr-preview">
-              <span className="ocr-label">
-                Test read · {Math.round(preview.confidence * 100)}% confidence
-              </span>
-              {preview.text ? (
-                <pre className="ocr-text">{preview.text}</pre>
-              ) : (
-                <p className="muted ocr-small">No text found in this region on the current frame.</p>
-              )}
+              <TestReadResult confidence={preview.confidence} text={preview.text} />
             </div>
           ) : null}
         </>

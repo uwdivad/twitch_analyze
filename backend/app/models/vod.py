@@ -11,6 +11,11 @@ VodJobStatus = Literal["queued", "fetching", "ingesting", "analyzing", "complete
 ACTIVE_VOD_STATUSES: frozenset[str] = frozenset({"queued", "fetching", "ingesting", "analyzing"})
 
 
+def vod_session_id(video_id: str) -> str:
+    """``chat_messages.session_id`` of every replay comment imported for a VOD."""
+    return f"vod:{video_id}"
+
+
 class VodMetadata(BaseModel):
     """VOD metadata returned by the Twitch GQL video query."""
 

@@ -12,15 +12,13 @@ import {
   type NewCapture
 } from '../../api/ocr';
 import type { OcrCapture, OcrCaptureAnalysis, OcrCaptureLogEntry } from '../../types';
-import { writeStoredChannel } from './useOcrWatches';
+import { errorMessage } from '../shared/errors';
+import { useIdSet } from '../shared/useIdSet';
+import { usePollWhile } from '../shared/usePollWhile';
+import { writeStoredChannel } from './ocrStorage';
 
 const POLL_INTERVAL_MS = 2000;
-const MAX_POLL_FAILURES = 5;
 const LOG_ROWS = 60;
-
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback;
-}
 
 export function isCaptureActive(capture: OcrCapture): boolean {
   return capture.status === 'starting' || capture.status === 'waiting' || capture.status === 'reading';
@@ -56,7 +54,7 @@ export function useOcrCaptures(): UseOcrCaptures {
   const [analysis, setAnalysis] = React.useState<OcrCaptureAnalysis | null>(null);
   const [isAnalyzing, setIsAnalyzing] = React.useState(false);
   const [isStarting, setIsStarting] = React.useState(false);
-  const [busyIds, setBusyIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [busyIds, markBusy] = useIdSet();
   const [error, setError] = React.useState('');
   const selectedRef = React.useRef<string | null>(null);
   selectedRef.current = selectedId;
@@ -128,18 +126,7 @@ export function useOcrCaptures(): UseOcrCaptures {
     wasActiveRef.current = selectedActive;
   }, [selectedActive, selectedId, loadAnalysis]);
 
-  const markBusy = React.useCallback((captureId: string, busy: boolean) => {
-    setBusyIds((current) => {
-      const next = new Set(current);
-      if (busy) {
-        next.add(captureId);
-      } else {
-        next.delete(captureId);
-      }
-      return next;
-    });
-  }, []);
-
+  // Runs one row action: marks the row busy, and stores the capture the backend returns.
   const act = React.useCallback(
     async (captureId: string, fallback: string, action: () => Promise<OcrCapture | void>) => {
       markBusy(captureId, true);
@@ -215,58 +202,23 @@ export function useOcrCaptures(): UseOcrCaptures {
     }
   }, [loadAnalysis]);
 
-  // Poll while anything is still changing. Each poll is scheduled only after the
-  // previous request settles, so requests never overlap. Keyed on the busy id set so
-  // counter updates do not restart the loop.
+  // Poll while anything is still changing, keyed on the busy id set so counter updates
+  // do not restart the loop.
   const busyKey = captures
     .filter(isCaptureBusy)
     .map((capture) => capture.capture_id)
     .sort()
     .join(',');
 
-  React.useEffect(() => {
-    if (!busyKey) {
-      return;
-    }
-
-    let disposed = false;
-    let timer: number | null = null;
-    let failures = 0;
-
-    const poll = async () => {
-      timer = null;
-      try {
-        await refresh();
-        if (disposed) {
-          return;
-        }
-        failures = 0;
-      } catch (err) {
-        if (disposed) {
-          return;
-        }
-        failures += 1;
-        if (failures >= MAX_POLL_FAILURES) {
-          setError(`Lost contact with the backend: ${errorMessage(err, 'request failed')}`);
-          return;
-        }
-      }
-      if (!disposed) {
-        timer = window.setTimeout(poll, POLL_INTERVAL_MS);
-      }
-    };
-
-    timer = window.setTimeout(poll, POLL_INTERVAL_MS);
-
-    return () => {
-      disposed = true;
-      if (timer !== null) {
-        window.clearTimeout(timer);
-      }
-      // One last read so the final state (finished, search done) is shown.
+  usePollWhile(busyKey, {
+    intervalMs: POLL_INTERVAL_MS,
+    poll: refresh,
+    onGiveUp: setError,
+    // One last read so the final state (finished, search done) is shown.
+    onStop: () => {
       refresh().catch(() => undefined);
-    };
-  }, [busyKey, refresh]);
+    }
+  });
 
   return {
     captures,

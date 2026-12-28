@@ -4,6 +4,8 @@ Subclasses name the topic/group and say how to parse a record and insert a batch
 The loop batches records, inserts them, and commits offsets only after a successful
 insert; while an insert is failing it stops fetching so the in-memory batch stays
 bounded, and retries the same batch.
+
+All three consumers (chat, transcripts, OCR readings) run this loop.
 """
 
 import asyncio
@@ -46,6 +48,8 @@ def install_stop_signals(loop: asyncio.AbstractEventLoop, stop: Callable[[], Non
 class BatchConsumerWorker(Generic[T]):
     # Human name used in log lines ("transcript", "OCR reading").
     label = "record"
+    # What one inserted batch holds, for the "Inserted N ..." line; "<label> rows" when None.
+    rows_label: str | None = None
 
     def __init__(self, batch_size: int = 100, flush_interval_seconds: float = 1.0) -> None:
         settings = get_settings()
@@ -79,6 +83,9 @@ class BatchConsumerWorker(Generic[T]):
 
     async def insert(self, repo: Any, batch: list[T]) -> None:
         raise NotImplementedError
+
+    async def before_insert_retry(self, repo: Any) -> None:
+        """Called before re-inserting a batch whose previous insert failed."""
 
     async def connect_repo(self) -> Any:
         settings = self._settings
@@ -125,6 +132,8 @@ class BatchConsumerWorker(Generic[T]):
                     or now - last_flush >= self._flush_interval_seconds
                 )
                 if should_flush:
+                    if retry_pending:
+                        await self.before_insert_retry(self._repo)
                     try:
                         await self.insert(self._repo, batch)
                     except Exception:
@@ -136,7 +145,9 @@ class BatchConsumerWorker(Generic[T]):
                         retry_pending = False
                         WORKER_BATCHES_INSERTED.inc()
                         await self._commit_offsets()
-                        logger.info("Inserted %s %s rows into ClickHouse", len(batch), self.label)
+                        logger.info(
+                            "Inserted %s %s into ClickHouse", len(batch), self.rows_label or f"{self.label} rows"
+                        )
                         batch.clear()
                         last_flush = now
                 elif consumed_records and not batch:

@@ -3,7 +3,7 @@ import React from 'react';
 import { Segmented } from '../../components/ui/Segmented';
 import type { ClipMode, ClipPlatform } from '../../types';
 
-export const DURATION_OPTIONS: ReadonlyArray<{ value: '5' | '10' | '15'; label: string }> = [
+const DURATION_OPTIONS: ReadonlyArray<{ value: '5' | '10' | '15'; label: string }> = [
   { value: '5', label: '5 min' },
   { value: '10', label: '10 min' },
   { value: '15', label: '15 min' }

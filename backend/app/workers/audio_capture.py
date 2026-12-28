@@ -2,7 +2,8 @@ import asyncio
 import logging
 import os
 from collections import deque
-from contextlib import suppress
+from collections.abc import AsyncIterator, Set
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,9 @@ from app.storage.kafka import KafkaJsonProducer
 from app.workers.batch_consumer import install_stop_signals
 
 logger = logging.getLogger(__name__)
+
+# ffmpeg names each chunk after its start time; parse_chunk_started_at reads it back.
+CHUNK_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 
 
 @dataclass(frozen=True)
@@ -58,7 +62,7 @@ def build_ffmpeg_command(output_pattern: Path, segment_seconds: int) -> list[str
 
 def parse_chunk_started_at(path: Path) -> datetime | None:
     try:
-        return datetime.strptime(path.stem, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        return datetime.strptime(path.stem, CHUNK_TIMESTAMP_FORMAT).replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -111,7 +115,7 @@ class AudioCaptureWorker:
                 await self._capture_until_exit(channel_login, channel_dir, processed)
                 # Keep chunk processing/cleanup inside the protected retry loop so a
                 # transient Kafka publish error cannot silently kill this channel's task.
-                await self._process_ready_chunks(channel_login, channel_dir, processed)
+                await self._process_chunks(channel_login, channel_dir, processed)
                 await self._cleanup_expired_chunks(channel_dir, processed)
             except asyncio.CancelledError:
                 raise
@@ -124,62 +128,16 @@ class AudioCaptureWorker:
                 pass
 
     async def _capture_until_exit(self, channel_login: str, channel_dir: Path, processed: set[Path]) -> None:
-        output_pattern = channel_dir / "%Y%m%dT%H%M%SZ.wav"
-        env = dict(os.environ)
-        env["TZ"] = "UTC"
-        streamlink = await asyncio.create_subprocess_exec(
-            *build_streamlink_command(channel_login),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        if streamlink.stdout is None:
-            raise RuntimeError("Streamlink stdout pipe was not created")
-        ffmpeg = await asyncio.create_subprocess_exec(
-            *build_ffmpeg_command(output_pattern, self._settings.audio_segment_seconds),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        logger.info("Started audio capture for %s", channel_login)
-        streamlink_stderr_task, streamlink_stderr = self._start_stderr_drain(streamlink)
-        ffmpeg_stderr_task, ffmpeg_stderr = self._start_stderr_drain(ffmpeg)
-        pump_task = asyncio.create_task(self._pump_stream(streamlink, ffmpeg))
-        streamlink_wait = asyncio.create_task(streamlink.wait())
-        ffmpeg_wait = asyncio.create_task(ffmpeg.wait())
-
-        try:
+        """Capture until streamlink or ffmpeg exits or the worker is stopped,
+        transcribing finished chunks as they appear."""
+        async with self._capture_pipeline(channel_login, channel_dir) as exits:
+            logger.info("Started audio capture for %s", channel_login)
             while not self._stop.is_set():
-                done, _ = await asyncio.wait(
-                    {streamlink_wait, ffmpeg_wait},
-                    timeout=2,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                await self._process_ready_chunks(channel_login, channel_dir, processed)
+                done, _ = await asyncio.wait(exits, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                await self._process_chunks(channel_login, channel_dir, processed)
                 await self._cleanup_expired_chunks(channel_dir, processed)
                 if done:
                     break
-        finally:
-            pump_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await pump_task
-            await self._terminate_process(ffmpeg)
-            await self._terminate_process(streamlink)
-            for wait_task in (streamlink_wait, ffmpeg_wait):
-                if not wait_task.done():
-                    wait_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await wait_task
-            await self._finish_stderr_drain(streamlink_stderr_task)
-            await self._finish_stderr_drain(ffmpeg_stderr_task)
-
-        streamlink_error = "\n".join(streamlink_stderr).strip()
-        ffmpeg_error = "\n".join(ffmpeg_stderr).strip()
-        if streamlink.returncode not in (0, None):
-            logger.warning("Streamlink exited for %s with %s: %s", channel_login, streamlink.returncode, streamlink_error)
-        if ffmpeg.returncode not in (0, None):
-            logger.warning("FFmpeg exited for %s with %s: %s", channel_login, ffmpeg.returncode, ffmpeg_error)
 
     async def capture_channel_for_duration(self, channel_login: str, duration_seconds: int) -> int:
         if self._openai is None:
@@ -192,7 +150,8 @@ class AudioCaptureWorker:
         before = set(channel_dir.glob("*.wav"))
         try:
             await self._capture_for_duration(channel_login, channel_dir, processed, before, duration_seconds)
-            await self._process_all_chunks(channel_login, channel_dir, processed, before)
+            # ffmpeg has stopped, so the last (partial) chunk is complete too.
+            await self._process_chunks(channel_login, channel_dir, processed, skip=before, require_ready=False)
         finally:
             await self._producer.stop()
             await self._cleanup_expired_chunks(channel_dir, processed)
@@ -206,7 +165,35 @@ class AudioCaptureWorker:
         existing: set[Path],
         duration_seconds: int,
     ) -> None:
-        output_pattern = channel_dir / "%Y%m%dT%H%M%SZ.wav"
+        """Like ``_capture_until_exit`` but also ends after ``duration_seconds``,
+        and leaves the ``existing`` chunks of earlier captures alone."""
+        async with self._capture_pipeline(channel_login, channel_dir) as exits:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + duration_seconds
+            logger.info("Started timed audio capture for %s (%ss)", channel_login, duration_seconds)
+            while not self._stop.is_set():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                done, _ = await asyncio.wait(exits, timeout=min(2, remaining), return_when=asyncio.FIRST_COMPLETED)
+                await self._process_chunks(channel_login, channel_dir, processed, skip=existing)
+                if done:
+                    break
+
+    @asynccontextmanager
+    async def _capture_pipeline(
+        self,
+        channel_login: str,
+        channel_dir: Path,
+    ) -> AsyncIterator[set[asyncio.Task[int]]]:
+        """Run ``streamlink | ffmpeg``, which writes timestamped WAV chunks into ``channel_dir``.
+
+        Yields the exit tasks of both processes so the caller can wait for either to
+        end. Leaving the block stops both processes; unless the block raised, a
+        non-zero exit is then logged with the tail of that process's stderr.
+        """
+        output_pattern = channel_dir / f"{CHUNK_TIMESTAMP_FORMAT}.wav"
+        # TZ=UTC: ffmpeg's -strftime uses local time, and chunk names are read back as UTC.
         env = dict(os.environ)
         env["TZ"] = "UTC"
         streamlink = await asyncio.create_subprocess_exec(
@@ -229,22 +216,9 @@ class AudioCaptureWorker:
         pump_task = asyncio.create_task(self._pump_stream(streamlink, ffmpeg))
         streamlink_wait = asyncio.create_task(streamlink.wait())
         ffmpeg_wait = asyncio.create_task(ffmpeg.wait())
-        deadline = asyncio.get_running_loop().time() + duration_seconds
-        logger.info("Started timed audio capture for %s (%ss)", channel_login, duration_seconds)
 
         try:
-            while not self._stop.is_set():
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    break
-                done, _ = await asyncio.wait(
-                    {streamlink_wait, ffmpeg_wait},
-                    timeout=min(2, remaining),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                await self._process_new_ready_chunks(channel_login, channel_dir, processed, existing)
-                if done:
-                    break
+            yield {streamlink_wait, ffmpeg_wait}
         finally:
             pump_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -265,54 +239,6 @@ class AudioCaptureWorker:
             logger.warning("Streamlink exited for %s with %s: %s", channel_login, streamlink.returncode, streamlink_error)
         if ffmpeg.returncode not in (0, None):
             logger.warning("FFmpeg exited for %s with %s: %s", channel_login, ffmpeg.returncode, ffmpeg_error)
-
-    async def _process_new_ready_chunks(
-        self,
-        channel_login: str,
-        channel_dir: Path,
-        processed: set[Path],
-        existing: set[Path],
-    ) -> None:
-        for path in sorted(channel_dir.glob("*.wav")):
-            if path in existing or path in processed or not self._is_ready(path):
-                continue
-            started_at = parse_chunk_started_at(path)
-            if started_at is None:
-                processed.add(path)
-                logger.warning("Skipping audio chunk with unexpected filename: %s", path)
-                continue
-            chunk = AudioChunk(
-                channel_login=channel_login,
-                path=path,
-                started_at=started_at,
-                ended_at=started_at + timedelta(seconds=self._settings.audio_segment_seconds),
-            )
-            await self._transcribe_and_publish(chunk)
-            processed.add(path)
-
-    async def _process_all_chunks(
-        self,
-        channel_login: str,
-        channel_dir: Path,
-        processed: set[Path],
-        existing: set[Path],
-    ) -> None:
-        for path in sorted(channel_dir.glob("*.wav")):
-            if path in existing or path in processed:
-                continue
-            started_at = parse_chunk_started_at(path)
-            if started_at is None:
-                processed.add(path)
-                logger.warning("Skipping audio chunk with unexpected filename: %s", path)
-                continue
-            chunk = AudioChunk(
-                channel_login=channel_login,
-                path=path,
-                started_at=started_at,
-                ended_at=started_at + timedelta(seconds=self._settings.audio_segment_seconds),
-            )
-            await self._transcribe_and_publish(chunk)
-            processed.add(path)
 
     async def _pump_stream(
         self,
@@ -336,9 +262,24 @@ class AudioCaptureWorker:
                 with suppress(BrokenPipeError, ConnectionResetError):
                     await ffmpeg.stdin.wait_closed()
 
-    async def _process_ready_chunks(self, channel_login: str, channel_dir: Path, processed: set[Path]) -> None:
+    async def _process_chunks(
+        self,
+        channel_login: str,
+        channel_dir: Path,
+        processed: set[Path],
+        *,
+        skip: Set[Path] = frozenset(),
+        require_ready: bool = True,
+    ) -> None:
+        """Transcribe and publish every chunk not in ``processed`` or ``skip``, oldest first.
+
+        ``require_ready`` leaves out a chunk ffmpeg may still be writing; turn it off
+        only once ffmpeg has stopped.
+        """
         for path in sorted(channel_dir.glob("*.wav")):
-            if path in processed or not self._is_ready(path):
+            if path in skip or path in processed:
+                continue
+            if require_ready and not self._is_ready(path):
                 continue
             started_at = parse_chunk_started_at(path)
             if started_at is None:

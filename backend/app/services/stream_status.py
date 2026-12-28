@@ -14,6 +14,15 @@ All three checks are keyless so the Streams view works without registering apps:
 Every platform is checked independently and concurrently; a failure on one is
 reported as that platform's ``error`` entry rather than failing the request.
 Results are cached briefly per (platform, handle) because the dashboard re-polls.
+
+Layout: pure parsers first (``normalize_handle``, ``twitch_status_from_gql``,
+``kick_status_from_json``, ``parse_youtube_live_page`` / ``youtube_status_from_page``),
+then ``StreamStatusService``, which owns the HTTP requests and the cache.
+
+Not to be confused with ``app.ingestion.live_status``: that module is a separate
+implementation for the OCR agent and feed captures (``LiveStatusSource`` per platform
+with *check* and *search*, returning ``LiveStatus``). This one serves only the Streams
+dashboard lookup (``PlatformStatus``, TTL cache). They are kept apart on purpose.
 """
 
 from __future__ import annotations
@@ -62,6 +71,7 @@ BROWSER_USER_AGENT = (
 # Skips YouTube's EU consent interstitial, which would hide the player data.
 YOUTUBE_COOKIES = {"CONSENT": "YES+cb", "SOCS": "CAI"}
 # Cap on the HTML read from a YouTube page; the fields we need are in the first ~1 MB.
+# The shared fetcher applies it to every response, so Kick's (small) JSON is capped too.
 YOUTUBE_MAX_BYTES = 3_000_000
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -188,7 +198,7 @@ def kick_status_from_json(payload: dict[str, Any], handle: str, checked_at: date
     if isinstance(categories, list) and categories and isinstance(categories[0], dict):
         category = categories[0].get("name") or ""
     thumbnail = livestream.get("thumbnail")
-    thumbnail_url = thumbnail.get("url") or "" if isinstance(thumbnail, dict) else (thumbnail or "")
+    thumbnail_url = (thumbnail.get("url") or "") if isinstance(thumbnail, dict) else (thumbnail or "")
     return PlatformStatus(
         state="live",
         title=livestream.get("session_title") or "",
@@ -377,12 +387,18 @@ class StreamStatusService:
         return StreamStatusResponse(name=name.strip(), checked_at=checked_at, platforms=list(results))
 
     async def status(self, platform: StreamPlatform, handle: str, settings: Settings) -> PlatformStatus:
-        """Cached status for one platform/handle; never raises."""
+        """Cached status for one platform/handle; never raises.
+
+        Error results are cached like any other, so a blocked or slow platform is
+        not re-requested on every dashboard poll.
+        """
         key = (platform, handle)
-        cached = self._cache.get(key)
         now = self._now()
-        if cached is not None and cached[0] > now:
-            return cached[1]
+        cached = self._cache.get(key)
+        if cached is not None:
+            expires_at, cached_status = cached
+            if expires_at > now:
+                return cached_status
         checked_at = datetime.now(UTC)
         timeout = max(1.0, float(settings.stream_status_timeout_seconds))
         try:
@@ -400,6 +416,7 @@ class StreamStatusService:
         return result
 
     def _prune_cache(self, now: float) -> None:
+        """Drop expired entries so handles that are never polled again do not pile up."""
         expired = [key for key, (expires_at, _status) in self._cache.items() if expires_at <= now]
         for key in expired:
             self._cache.pop(key, None)
@@ -407,6 +424,21 @@ class StreamStatusService:
     @staticmethod
     def _error(platform: StreamPlatform, handle: str, checked_at: datetime, detail: str) -> PlatformStatus:
         return PlatformStatus(platform=platform, handle=handle, state="error", detail=detail, checked_at=checked_at)
+
+    @staticmethod
+    def _not_found(
+        platform: StreamPlatform, handle: str, checked_at: datetime, channel_url: str, detail: str
+    ) -> PlatformStatus:
+        return PlatformStatus(
+            platform=platform,
+            handle=handle,
+            state="not_found",
+            channel_url=channel_url,
+            detail=detail,
+            checked_at=checked_at,
+        )
+
+    # -- one HTTP check per platform; parsing is done by the pure functions above --
 
     async def _check(
         self, platform: StreamPlatform, handle: str, settings: Settings, checked_at: datetime
@@ -431,13 +463,8 @@ class StreamStatusService:
             float(settings.stream_status_timeout_seconds),
         )
         if status == 404:
-            return PlatformStatus(
-                platform="kick",
-                handle=handle,
-                state="not_found",
-                channel_url=f"https://kick.com/{handle}",
-                detail=f"No Kick channel named {handle}",
-                checked_at=checked_at,
+            return self._not_found(
+                "kick", handle, checked_at, f"https://kick.com/{handle}", f"No Kick channel named {handle}"
             )
         if status >= 400:
             blocked = " (blocked by Cloudflare)" if status in (403, 429) else ""
@@ -454,18 +481,18 @@ class StreamStatusService:
         base_url = settings.youtube_base_url.rstrip("/")
         headers = {"User-Agent": BROWSER_USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
         timeout = float(settings.stream_status_timeout_seconds)
-        status, text = await self._fetch_text(f"{base_url}/@{quote(handle, safe='')}/live", headers, YOUTUBE_COOKIES, timeout)
+        slug = quote(handle, safe="")
+        status, text = await self._fetch_text(f"{base_url}/@{slug}/live", headers, YOUTUBE_COOKIES, timeout)
         if status == 404:
             # Legacy custom URLs (youtube.com/c/<name>) predate handles.
-            status, text = await self._fetch_text(f"{base_url}/c/{quote(handle, safe='')}/live", headers, YOUTUBE_COOKIES, timeout)
+            status, text = await self._fetch_text(f"{base_url}/c/{slug}/live", headers, YOUTUBE_COOKIES, timeout)
         if status == 404:
-            return PlatformStatus(
-                platform="youtube",
-                handle=handle,
-                state="not_found",
-                channel_url=f"https://www.youtube.com/@{handle}",
-                detail=f"No YouTube channel named @{handle}",
-                checked_at=checked_at,
+            return self._not_found(
+                "youtube",
+                handle,
+                checked_at,
+                f"https://www.youtube.com/@{handle}",
+                f"No YouTube channel named @{handle}",
             )
         if status >= 400:
             raise RuntimeError(f"YouTube returned HTTP {status}")
@@ -478,6 +505,7 @@ class StreamStatusService:
         cookies: dict[str, str] | None,
         timeout_seconds: float,
     ) -> tuple[int, str]:
+        """GET ``url`` and return ``(HTTP status, body text)``; HTTP errors are not raised."""
         if self._injected_fetch is not None:
             return await self._injected_fetch(url, headers, cookies, timeout_seconds)
         if self._session is None or self._session.closed:

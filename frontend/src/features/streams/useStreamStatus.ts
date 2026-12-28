@@ -2,6 +2,8 @@ import React from 'react';
 
 import { lookupStreamStatus, type StreamHandleOverrides } from '../../api/streams';
 import type { StreamPlatform, StreamStatusResponse } from '../../types';
+import { errorMessage } from '../shared/errors';
+import { readStorage, writeStorage } from '../shared/storage';
 
 // How often the open lookup is re-checked; the backend caches answers for a shorter time.
 export const POLL_INTERVAL_MS = 60_000;
@@ -14,10 +16,6 @@ export type StreamQuery = {
   overrides: StreamHandleOverrides;
 };
 
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback;
-}
-
 function isQuery(value: unknown): value is StreamQuery {
   if (!value || typeof value !== 'object') {
     return false;
@@ -26,12 +24,12 @@ function isQuery(value: unknown): value is StreamQuery {
   return typeof candidate.name === 'string' && (!candidate.overrides || typeof candidate.overrides === 'object');
 }
 
-export function readStoredQuery(): StreamQuery | null {
+function readStoredQuery(): StreamQuery | null {
+  const raw = readStorage('session', STORAGE_KEY);
+  if (!raw) {
+    return null;
+  }
   try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return null;
-    }
     const parsed: unknown = JSON.parse(raw);
     return isQuery(parsed) && parsed.name.trim() ? { name: parsed.name, overrides: parsed.overrides ?? {} } : null;
   } catch {
@@ -40,15 +38,7 @@ export function readStoredQuery(): StreamQuery | null {
 }
 
 function writeStoredQuery(query: StreamQuery | null): void {
-  try {
-    if (query) {
-      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(query));
-    } else {
-      window.sessionStorage.removeItem(STORAGE_KEY);
-    }
-  } catch {
-    // Storage can be unavailable (private mode, blocked site data); persistence is a convenience.
-  }
+  writeStorage('session', STORAGE_KEY, query ? JSON.stringify(query) : null);
 }
 
 export type UseStreamStatus = {

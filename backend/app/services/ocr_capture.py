@@ -22,11 +22,12 @@ Afterwards (or while it runs) ``analysis`` gives the whole-capture view, ``start
 looks up the names it found, and ``start_agent`` hands the recurring lines to the
 lookup agent.
 
-Storage: ``<ocr_data_dir>/captures/<id>.jsonl`` is the log (samples and notes) and
-``<id>.json`` the capture with its lookups; finished captures are listed from there at
-startup. Each lookup is also published once to the OCR Kafka topic as an
-``OcrReading`` (the feed line plus the live checks), so it reaches ClickHouse and the
-Readings list like a watch reading. The per-second samples stay in the log file.
+Storage (``ocr_capture_store.py``): ``<ocr_data_dir>/captures/<id>.jsonl`` is the log
+(samples and notes) and ``<id>.json`` the capture with its lookups; finished captures
+are listed from there at startup. Each lookup is also published once to the OCR Kafka
+topic as an ``OcrReading`` (the feed line plus the live checks), so it reaches
+ClickHouse and the Readings list like a watch reading. The per-second samples stay in
+the log file.
 
 The OCR text is untrusted: names only ever reach the read-only ``LiveStatusSource``
 lookups, which validate every handle (``clean_handle``).
@@ -40,7 +41,6 @@ import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
@@ -48,7 +48,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.core.config import Settings
-from app.core.json import dumps, loads
 from app.ingestion.frame_grab import grab_frame, live_page_url, resolve_live_url
 from app.ingestion.frame_stream import Box, FrameStream, crop_image, open_frame_stream, to_jpeg, union, within
 from app.ingestion.live_status import LiveStatusSource
@@ -70,9 +69,10 @@ from app.models.ocr_capture import (
     OcrCaptureSample,
 )
 from app.services.ocr_agent import MAX_TEXT_CHARS, AgentOutcome, LiveLookupAgent, build_live_sources
+from app.services.ocr_capture_store import CAPTURES_DIR, CaptureStore, format_log, samples_of
 from app.services.ocr_engine import OcrEngine
 from app.services.ocr_names import NameTracker, TrackedName, analyze, longest_digit_run, recurring_lines
-from app.services.ocr_watch import Publisher, _write_json_atomic
+from app.services.ocr_watch import Publisher, cancel_and_wait
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,6 @@ __all__ = [
     "state_label",
 ]
 
-CAPTURES_DIR = "captures"
 LOG_TAIL_ENTRIES = 200
 # How close a search hit must be to the name to be accepted.
 MATCH_SIMILARITY = 0.85
@@ -136,50 +135,19 @@ def state_label(status: LiveStatus) -> str:
     return f"error: {status.error}" if status.error else "no channel"
 
 
-def format_log(entries: list[CaptureLogEntry]) -> str:
-    """The capture log as text: one line per sample, ``#`` lines for notes."""
-    rows: list[str] = []
-    for entry in entries:
-        stamp = entry.at.astimezone().strftime("%H:%M:%S")
-        if entry.kind == "note":
-            rows.append(f"# {stamp} {entry.text}")
-        else:
-            rows.append(
-                f"{stamp} #{entry.n} ocr={entry.ocr_seconds:.2f}s conf={entry.confidence:.2f} | "
-                + " / ".join(entry.lines)
-            )
-    return "\n".join(rows) + ("\n" if rows else "")
+def _box(region: OcrRegion) -> Box:
+    return (region.x, region.y, region.w, region.h)
 
 
-def _read_log(path: Path) -> list[CaptureLogEntry]:
-    entries: list[CaptureLogEntry] = []
-    try:
-        with open(path, encoding="utf-8") as handle:
-            for row in handle:
-                if not row.strip():
-                    continue
-                try:
-                    entries.append(CaptureLogEntry.model_validate(loads(row)))
-                except ValueError:
-                    continue  # a half-written last line after a crash
-    except FileNotFoundError:
-        pass
-    return entries
+def _order_suffix(lookup: NameLookup) -> str:
+    return f" ({lookup.order})" if lookup.order else ""
 
 
-def _samples_of(entries: list[CaptureLogEntry]) -> list[OcrCaptureSample]:
-    return [
-        OcrCaptureSample(
-            n=entry.n,
-            at=entry.at,
-            ocr_seconds=entry.ocr_seconds,
-            confidence=entry.confidence,
-            lines=entry.lines,
-            match=entry.match,
-        )
-        for entry in entries
-        if entry.kind == "sample"
-    ]
+def _names_to_search(analysis: OcrCaptureAnalysis, request: CaptureSearchRequest) -> list[tuple[str, str, str]]:
+    """``(name, order, line)`` for every name the search step may look up, best first."""
+    if request.only_same_line:
+        return [(row.name, row.order, row.line) for row in analysis.same_line]
+    return [(row.name, "", "") for row in analysis.names if request.include_on_screen or row.kind == "feed"]
 
 
 @dataclass
@@ -200,6 +168,8 @@ class _Frame:
 class _Run:
     capture: OcrCapture
     frame: _Frame | None = None
+    # Frames taken from the stream so far, read or skipped; the newest frame's ``seq``.
+    frames_taken: int = 0
     # (seq, data URL) of the frame last encoded for the dashboard.
     frame_view: tuple[int, str] | None = None
     # Held in memory while the capture runs; read back from the log file afterwards.
@@ -212,6 +182,54 @@ class _Run:
     category_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     analysis: OcrCaptureAnalysis | None = None
     analysis_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class _Connection:
+    """One capture's ffmpeg connection to the stream, reopened after a failure."""
+
+    # The part of the frame ffmpeg is asked for.
+    sent: OcrRegion
+    stream: FrameStream | None = None
+    # Failed attempts in a row.
+    failures: int = 0
+
+    async def close(self) -> None:
+        if self.stream is not None:
+            await self.stream.close()
+            self.stream = None
+
+
+@dataclass
+class _GateState:
+    """The match gate of one running capture: when to look for the number, and whether a match is on."""
+
+    config: MatchGate
+    # The gate region inside the frames ffmpeg sends.
+    box: Box
+    # Frames between checks.
+    every: int
+    since_check: int
+    active: bool = False
+    misses: int = 0
+
+    @classmethod
+    def start(cls, gate: MatchGate, sent: OcrRegion, interval_seconds: int) -> _GateState:
+        every = max(1, round(gate.interval_seconds / interval_seconds))
+        # since_check starts at a full interval so the first frame is checked.
+        return cls(config=gate, box=within(gate.region, sent), every=every, since_check=every)
+
+    def check_due(self) -> bool:
+        """Count one frame; True when the number must be looked for in it.
+
+        Checks run on the gate's own interval; after a miss during a match, every frame
+        is checked until the number is back or ``gate.misses`` in a row say the match is over.
+        """
+        self.since_check += 1
+        if self.since_check >= self.every or (self.active and self.misses):
+            self.since_check = 0
+            return True
+        return False
 
 
 class OcrCaptureManager:
@@ -237,7 +255,7 @@ class OcrCaptureManager:
         self._settings = settings_provider
         self._engine = engine
         self._agent_factory = agent_factory
-        self._dir = data_dir / CAPTURES_DIR
+        self._store = CaptureStore(data_dir / CAPTURES_DIR)
         self._publisher = publisher
         self._remember = remember
         self._sources_factory = sources_factory
@@ -256,19 +274,13 @@ class OcrCaptureManager:
 
     async def start(self) -> None:
         """List the captures saved by earlier runs of the API."""
-        if not self._dir.is_dir():
-            return
-        for path in sorted(self._dir.glob("*.json")):
-            try:
-                capture = OcrCapture.model_validate(loads(path.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                logger.warning("Skipping unreadable OCR capture file %s", path, exc_info=True)
-                continue
+        for capture in self._store.load_captures():
             interrupted = capture.status in ACTIVE_CAPTURE_STATUSES
             if interrupted:
                 capture.status = "stopped"
                 capture.detail = "Interrupted by a backend restart"
                 capture.finished_at = capture.finished_at or capture.updated_at
+            # Nothing that was running in the old process is running now.
             if interrupted or capture.search_running or capture.agent_status == "pending":
                 capture.search_running = False
                 if capture.agent_status == "pending":
@@ -276,57 +288,11 @@ class OcrCaptureManager:
                 self._persist(capture)
             self._runs[capture.capture_id] = _Run(capture=capture)
         if self._runs:
-            logger.info("Loaded %s OCR capture(s) from %s", len(self._runs), self._dir)
+            logger.info("Loaded %s OCR capture(s) from %s", len(self._runs), self._store.directory)
 
     async def stop(self) -> None:
         for capture_id in list(self._runs):
             await self._cancel(self._runs[capture_id])
-
-    async def _cancel(self, run: _Run) -> None:
-        tasks = [task for task in (run.task, *run.side_tasks) if task is not None and not task.done()]
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError, Exception):
-                await task
-
-    def _spawn(self, run: _Run, coroutine: Awaitable[None], name: str) -> None:
-        task = asyncio.ensure_future(coroutine)
-        task.set_name(name)
-        run.side_tasks.add(task)
-        task.add_done_callback(run.side_tasks.discard)
-
-    # -- storage --------------------------------------------------------------
-
-    def _log_path(self, capture_id: str) -> Path:
-        return self._dir / f"{capture_id}.jsonl"
-
-    def _persist(self, capture: OcrCapture) -> None:
-        try:
-            _write_json_atomic(self._dir / f"{capture.capture_id}.json", capture.model_dump(mode="json"))
-        except OSError:
-            logger.warning("Failed to save OCR capture %s", capture.capture_id, exc_info=True)
-
-    def _append(self, run: _Run, entry: CaptureLogEntry) -> None:
-        if run.log is not None:
-            run.log.append(entry)
-        try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            with open(self._log_path(run.capture.capture_id), "a", encoding="utf-8") as handle:
-                handle.write(dumps(entry.model_dump(mode="json")) + "\n")
-        except OSError:
-            logger.warning("Failed to write the OCR capture log for %s", run.capture.capture_id, exc_info=True)
-
-    def _note(self, run: _Run, text: str) -> None:
-        self._append(run, CaptureLogEntry(kind="note", at=datetime.now(UTC), text=text))
-
-    async def _entries(self, run: _Run) -> list[CaptureLogEntry]:
-        return await asyncio.to_thread(_read_log, self._log_path(run.capture.capture_id))
-
-    async def _samples(self, run: _Run) -> list[OcrCaptureSample]:
-        if run.samples is not None:
-            return list(run.samples)
-        return _samples_of(await self._entries(run))
 
     # -- queries --------------------------------------------------------------
 
@@ -385,30 +351,18 @@ class OcrCaptureManager:
 
     # -- one-off preview ------------------------------------------------------
 
-    async def _match_id(self, gate_image: bytes, min_digits: int) -> str:
-        """The match number in the gate image, or "" when there is none (no match on screen)."""
-        result = await self._engine.read(gate_image)
-        longest = longest_digit_run(result.lines)
-        return longest if len(longest) >= min_digits else ""
-
     async def preview(
         self, platform: str, channel_login: str, region: OcrRegion, gate: MatchGate | None
     ) -> OcrCapturePreview:
         """One frame: what the capture would read in the region, and whether a match is on."""
         settings = self._settings()
         async with self._sample_slots:
-            url = await self._resolve(
-                live_page_url(platform, channel_login),
-                settings.ocr_capture_stream_quality,
-                settings.ocr_resolve_timeout_seconds,
-            )
+            url = await self._stream_url(platform, channel_login, settings)
             frame = await self._grab(url, None, settings.ocr_frame_timeout_seconds)
-            crop = await asyncio.to_thread(self._crop, frame, (region.x, region.y, region.w, region.h))
-            result = await self._engine.read(crop)
+            result = await self._engine.read(await self._cropped(frame, _box(region)))
             match_id = ""
             if gate is not None:
-                box = (gate.region.x, gate.region.y, gate.region.w, gate.region.h)
-                match_id = await self._match_id(await asyncio.to_thread(self._crop, frame, box), gate.min_digits)
+                match_id = await self._match_id(await self._cropped(frame, _box(gate.region)), gate.min_digits)
         return OcrCapturePreview(
             region=OcrPreview(text=result.text, confidence=result.confidence, lines=result.lines),
             gate_checked=gate is not None,
@@ -449,9 +403,7 @@ class OcrCaptureManager:
         """Stop a running capture; what it read so far is kept."""
         run = self._runs[capture_id]
         if run.task is not None and not run.task.done():
-            run.task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await run.task
+            await cancel_and_wait([run.task])
         return run.capture
 
     async def delete(self, capture_id: str) -> None:
@@ -459,30 +411,12 @@ class OcrCaptureManager:
         if run is None:
             return
         await self._cancel(run)
-        for path in (self._dir / f"{capture_id}.json", self._log_path(capture_id)):
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
+        self._store.delete(capture_id)
 
-    # -- capture loop ---------------------------------------------------------
-
-    def _set(self, run: _Run, status: str, detail: str) -> None:
-        capture = run.capture
-        capture.status = status  # type: ignore[assignment]
-        capture.detail = detail
-        capture.updated_at = datetime.now(UTC)
-
-    def _finish(self, run: _Run, status: str, detail: str, error: str = "") -> None:
-        capture = run.capture
-        self._set(run, status, detail)
-        capture.error = error
-        capture.finished_at = capture.updated_at
-        skipped = f", {capture.skipped_frames} frames skipped with no match on screen" if capture.gate else ""
-        self._note(run, f"{detail}: {capture.sample_count} samples{skipped}")
-        # The log file has every sample; drop the in-memory copy.
-        run.samples = None
-        self._persist(capture)
+    # -- the capture task -----------------------------------------------------
 
     async def _run(self, run: _Run) -> None:
+        """Run the capture to its end and record how it ended."""
         capture = run.capture
         try:
             await self._capture(run)
@@ -510,203 +444,176 @@ class OcrCaptureManager:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    async def _cancel_side_tasks(self, run: _Run) -> None:
-        tasks = [task for task in run.side_tasks if not task.done()]
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError, Exception):
-                await task
+    def _set(self, run: _Run, status: str, detail: str) -> None:
+        capture = run.capture
+        capture.status = status  # type: ignore[assignment]
+        capture.detail = detail
+        capture.updated_at = datetime.now(UTC)
+
+    def _finish(self, run: _Run, status: str, detail: str, error: str = "") -> None:
+        capture = run.capture
+        self._set(run, status, detail)
+        capture.error = error
+        capture.finished_at = capture.updated_at
+        skipped = f", {capture.skipped_frames} frames skipped with no match on screen" if capture.gate else ""
+        self._note(run, f"{detail}: {capture.sample_count} samples{skipped}")
+        # The log file has every sample; drop the in-memory copy.
+        run.samples = None
+        self._persist(capture)
 
     async def _capture(self, run: _Run) -> None:
+        """The frame loop: take a frame, pass it through the match gate, read it, track names.
+
+        Returns when the capture's time is up; raises ``ToolFailure`` when the stream
+        is gone and ``_Halted`` when Stream OCR is turned off.
+        """
         capture = run.capture
-        gate = capture.gate
-        interval = capture.interval_seconds
         # ffmpeg sends the smallest rectangle that holds both the region and the gate.
-        sent = union(capture.region, gate.region) if gate else capture.region
-        region_box = within(capture.region, sent) if gate and sent != capture.region else None
-        gate_box = within(gate.region, sent) if gate else None
-        gate_every = max(1, round(gate.interval_seconds / interval)) if gate else 1  # frames between checks
-        since_check = gate_every  # so the first frame is checked
-        active, misses = gate is None, 0
+        sent = union(capture.region, capture.gate.region) if capture.gate else capture.region
+        gate = _GateState.start(capture.gate, sent, capture.interval_seconds) if capture.gate else None
+        # Where the region is inside the frames ffmpeg sends; None when they are the region.
+        region_box = within(capture.region, sent) if gate is not None and sent != capture.region else None
         tracker = NameTracker(
             streamer=capture.streamer_name or capture.channel_login,
             mode=capture.live_search,
             min_samples=capture.live_min_samples,
             max_names=LIVE_MAX_NAMES,
         )
-        stream: FrameStream | None = None
-        failures = 0
-        seq = 0
+        connection = _Connection(sent=sent)
         deadline = time.monotonic() + capture.minutes * 60
         try:
             while time.monotonic() < deadline:
                 settings = self._settings()
                 if not settings.enable_ocr:
                     raise _Halted("Stopped: Stream OCR was turned off in Settings")
-                try:
-                    if stream is None:
-                        url = await self._resolve(
-                            live_page_url(capture.platform, capture.channel_login),
-                            settings.ocr_capture_stream_quality,
-                            settings.ocr_resolve_timeout_seconds,
-                        )
-                        stream = await self._open_stream(url, sent, interval)
-                    image = await stream.read(settings.ocr_frame_timeout_seconds + interval)
-                except ToolFailure as exc:
-                    if stream is not None:
-                        await stream.close()
-                        stream = None
-                    failures += 1
-                    if failures > MAX_RECONNECTS:
-                        raise
-                    if capture.sample_count or capture.skipped_frames:
-                        self._note(run, f"stream interrupted ({str(exc)[:MAX_ERROR_CHARS]}), reconnecting")
-                    await self._sleep(RECONNECT_DELAY_SECONDS)
+                image = await self._next_frame(run, connection, settings)
+                if image is None:
                     continue
-                if failures or capture.status == "starting":
-                    failures = 0
-                    if gate and not active:
-                        self._set(run, "waiting", "Waiting for a match")
-                        if not capture.skipped_frames:
-                            self._note(run, "waiting for a match (no match number on screen yet)")
-                    else:
-                        self._set(run, "reading", "Reading")
+                if connection.failures or capture.status == "starting":
+                    connection.failures = 0
+                    self._mark_connected(run, gate)
 
-                if gate and gate_box:
-                    since_check += 1
-                    # Check on the gate's own interval; after a miss during a match, check every
-                    # frame until the number is back or `gate.misses` in a row say the match is over.
-                    if since_check >= gate_every or (active and misses):
-                        since_check = 0
-                        capture.gate_checks += 1
-                        gate_image = await asyncio.to_thread(self._crop, image, gate_box)
-                        seen = await self._match_id(gate_image, gate.min_digits)
-                        if not seen:
-                            misses += 1
-                            if active and misses >= gate.misses:
-                                active = False
-                                self._note(run, f"match {capture.match_id} off screen, paused")
-                                self._set(run, "waiting", "Waiting for a match")
-                        else:
-                            misses = 0
-                            same = SequenceMatcher(None, seen, capture.match_id).ratio() >= SAME_MATCH_SIMILARITY
-                            if not active or not same:
-                                self._note(run, f"match {seen} on screen, reading")
-                                active, capture.match_id = True, seen
-                                self._set(run, "reading", "Reading")
-                    if not active:
-                        capture.skipped_frames += 1
-                        capture.updated_at = datetime.now(UTC)
-                        seq += 1
-                        run.frame = _Frame(seq=seq, image=image, at=capture.updated_at, skipped=True)
+                if gate is not None:
+                    if gate.check_due():
+                        await self._check_gate(run, gate, image)
+                    if not gate.active:
+                        self._skip_frame(run, image)
                         continue
                     if region_box:
-                        image = await asyncio.to_thread(self._crop, image, region_box)
+                        image = await self._cropped(image, region_box)
 
-                started = time.monotonic()
-                result = await self._engine.read(image)
-                assert run.samples is not None
-                sample = OcrCaptureSample(
-                    n=len(run.samples) + 1,
-                    at=datetime.now(UTC),
-                    ocr_seconds=round(time.monotonic() - started, 3),
-                    confidence=result.confidence,
-                    lines=list(result.lines),
-                    match=capture.match_id,
-                )
-                run.samples.append(sample)
-                seq += 1
-                run.frame = _Frame(
-                    seq=seq,
-                    image=image,
-                    at=sample.at,
-                    n=sample.n,
-                    confidence=sample.confidence,
-                    lines=sample.lines,
-                    match=sample.match,
-                )
-                capture.sample_count = sample.n
-                capture.updated_at = sample.at
-                self._append(run, CaptureLogEntry(kind="sample", text="", **sample.model_dump()))
+                sample = await self._read_sample(run, image)
                 for entry in tracker.feed(sample.n, sample.lines):
                     # Lookups run in the background; the capture keeps sampling.
                     self._spawn(run, self._live_lookup(run, entry, sample.confidence), f"ocr-lookup-{entry.name}")
         finally:
-            if stream is not None:
-                await stream.close()
+            await connection.close()
+
+    async def _next_frame(self, run: _Run, connection: _Connection, settings: Settings) -> bytes | None:
+        """The next frame from the stream, connecting first when there is no connection.
+
+        None after a failed attempt that will be retried (the reconnect delay has then
+        been slept); the ``ToolFailure`` is raised once more than ``MAX_RECONNECTS``
+        attempts in a row have failed.
+        """
+        capture = run.capture
+        try:
+            if connection.stream is None:
+                url = await self._stream_url(capture.platform, capture.channel_login, settings)
+                connection.stream = await self._open_stream(url, connection.sent, capture.interval_seconds)
+            return await connection.stream.read(settings.ocr_frame_timeout_seconds + capture.interval_seconds)
+        except ToolFailure as exc:
+            await connection.close()
+            connection.failures += 1
+            if connection.failures > MAX_RECONNECTS:
+                raise
+            if capture.sample_count or capture.skipped_frames:
+                self._note(run, f"stream interrupted ({str(exc)[:MAX_ERROR_CHARS]}), reconnecting")
+            await self._sleep(RECONNECT_DELAY_SECONDS)
+            return None
+
+    def _mark_connected(self, run: _Run, gate: _GateState | None) -> None:
+        """Set the status after the first frame of a (re)connection."""
+        if gate is not None and not gate.active:
+            self._set(run, "waiting", "Waiting for a match")
+            if not run.capture.skipped_frames:
+                self._note(run, "waiting for a match (no match number on screen yet)")
+        else:
+            self._set(run, "reading", "Reading")
+
+    async def _match_id(self, gate_image: bytes, min_digits: int) -> str:
+        """The match number in the gate image, or "" when there is none (no match on screen)."""
+        result = await self._engine.read(gate_image)
+        longest = longest_digit_run(result.lines)
+        return longest if len(longest) >= min_digits else ""
+
+    async def _check_gate(self, run: _Run, gate: _GateState, image: bytes) -> None:
+        """Look for the match number in ``image`` and start, keep or pause the match accordingly."""
+        capture = run.capture
+        capture.gate_checks += 1
+        seen = await self._match_id(await self._cropped(image, gate.box), gate.config.min_digits)
+        if not seen:
+            gate.misses += 1
+            if gate.active and gate.misses >= gate.config.misses:
+                gate.active = False
+                self._note(run, f"match {capture.match_id} off screen, paused")
+                self._set(run, "waiting", "Waiting for a match")
+            return
+        gate.misses = 0
+        same = SequenceMatcher(None, seen, capture.match_id).ratio() >= SAME_MATCH_SIMILARITY
+        if not gate.active or not same:
+            self._note(run, f"match {seen} on screen, reading")
+            gate.active, capture.match_id = True, seen
+            self._set(run, "reading", "Reading")
+
+    def _show(self, run: _Run, image: bytes, at: datetime, sample: OcrCaptureSample | None) -> None:
+        """Keep the frame for the live view; ``sample`` is None for a frame dropped without OCR."""
+        run.frames_taken += 1
+        if sample is None:
+            run.frame = _Frame(seq=run.frames_taken, image=image, at=at, skipped=True)
+        else:
+            run.frame = _Frame(
+                seq=run.frames_taken,
+                image=image,
+                at=at,
+                n=sample.n,
+                confidence=sample.confidence,
+                lines=sample.lines,
+                match=sample.match,
+            )
+
+    def _skip_frame(self, run: _Run, image: bytes) -> None:
+        """Count a frame dropped without OCR because no match is on screen."""
+        capture = run.capture
+        capture.skipped_frames += 1
+        capture.updated_at = datetime.now(UTC)
+        self._show(run, image, capture.updated_at, None)
+
+    async def _read_sample(self, run: _Run, image: bytes) -> OcrCaptureSample:
+        """OCR the region image and log what was read as the capture's next sample."""
+        capture = run.capture
+        started = time.monotonic()
+        result = await self._engine.read(image)
+        assert run.samples is not None
+        sample = OcrCaptureSample(
+            n=len(run.samples) + 1,
+            at=datetime.now(UTC),
+            ocr_seconds=round(time.monotonic() - started, 3),
+            confidence=result.confidence,
+            lines=list(result.lines),
+            match=capture.match_id,
+        )
+        run.samples.append(sample)
+        self._show(run, image, sample.at, sample)
+        capture.sample_count = sample.n
+        capture.updated_at = sample.at
+        self._append(run, CaptureLogEntry(kind="sample", text="", **sample.model_dump()))
+        return sample
 
     # -- account lookups ------------------------------------------------------
 
-    async def _find_account(self, source: LiveStatusSource, name: str) -> AccountMatch:
-        """Exact handle first; if there is no such channel, the platform's search (where it has one)."""
-        async with self._lookup_slots:
-            status = await source.check(name)
-            how = "exact"
-            if not status.found:
-                lowered = name.lower()
-                for hit in await source.search(name):
-                    close = max(
-                        SequenceMatcher(None, lowered, value.lower()).ratio()
-                        for value in (hit.handle, hit.display_name or hit.handle)
-                    )
-                    if hit.found and close >= MATCH_SIMILARITY:
-                        # Search results can lag, so confirm the live state with a direct check.
-                        status, how = await source.check(hit.handle), "search"
-                        break
-        return AccountMatch(platform=source.platform, how=how, status=status)  # type: ignore[arg-type]
-
-    async def _lookup(self, name: str, order: str, line: str, source: str) -> NameLookup:
-        sources = self._sources_factory(self._settings())
-        accounts = await asyncio.gather(*(self._find_account(platform, name) for platform in sources.values()))
-        return NameLookup(name=name, order=order, line=line, source=source, accounts=list(accounts))  # type: ignore[arg-type]
-
-    def _record(self, run: _Run, lookup: NameLookup) -> None:
-        capture = run.capture
-        capture.lookups.append(lookup)
-        capture.names_looked_up = len(capture.lookups)
-        capture.live_found = sum(
-            1 for known in capture.lookups if any(account.status.is_live for account in known.accounts)
-        )
-        states = ", ".join(
-            f"{account.platform} {state_label(account.status)}"
-            + (f" {account.status.url}" if account.status.found else "")
-            for account in lookup.accounts
-        )
-        self._note(run, f"lookup {lookup.name}" + (f" ({lookup.order})" if lookup.order else "") + f": {states}")
-
-    async def _publish(self, run: _Run, lookup: NameLookup, confidence: float) -> None:
-        """One ``OcrReading`` per lookup: the feed line and its live checks, through Kafka."""
-        capture = run.capture
-        how = "looked up while capturing" if lookup.source == "live" else "looked up by the search step"
-        reading = OcrReading(
-            reading_id=str(uuid4()),
-            watch_id=capture.capture_id,
-            platform=capture.platform,
-            channel_login=capture.channel_login,
-            session_id=f"{capture.channel_login}:{lookup.at.date().isoformat()}",
-            captured_at=lookup.at,
-            text=lookup.line or lookup.name,
-            confidence=confidence,
-            region=capture.region,
-            agent_status="completed",
-            agent_summary=f"Feed capture: {lookup.name}"
-            + (f" ({lookup.order})" if lookup.order else "")
-            + f", {how} by name.",
-            live_checks=[account.status for account in lookup.accounts],
-            updated_at=lookup.at,
-        )
-        if self._remember is not None:
-            self._remember(reading)
-        if self._publisher is None:
-            return
-        try:
-            await self._publisher.publish(reading)
-        except Exception:
-            # A Kafka failure must not stop the capture; the lookup is in the capture file.
-            logger.exception("Failed to publish OCR capture lookup %s to Kafka", reading.reading_id)
-
     async def _live_lookup(self, run: _Run, entry: TrackedName, confidence: float) -> None:
+        """Look up a name the running capture read often enough, then record, clip and publish."""
         try:
             lookup = await self._lookup(entry.name, entry.order, entry.line, "live")
         except asyncio.CancelledError:
@@ -729,6 +636,76 @@ class OcrCaptureManager:
         self._persist(run.capture)
         await self._publish(run, lookup, confidence)
 
+    async def _lookup(self, name: str, order: str, line: str, source: str) -> NameLookup:
+        sources = self._sources_factory(self._settings())
+        accounts = await asyncio.gather(*(self._find_account(platform, name) for platform in sources.values()))
+        return NameLookup(name=name, order=order, line=line, source=source, accounts=list(accounts))  # type: ignore[arg-type]
+
+    async def _find_account(self, source: LiveStatusSource, name: str) -> AccountMatch:
+        """Exact handle first; if there is no such channel, the platform's search (where it has one)."""
+        async with self._lookup_slots:
+            status = await source.check(name)
+            how = "exact"
+            if not status.found:
+                lowered = name.lower()
+                for hit in await source.search(name):
+                    close = max(
+                        SequenceMatcher(None, lowered, value.lower()).ratio()
+                        for value in (hit.handle, hit.display_name or hit.handle)
+                    )
+                    if hit.found and close >= MATCH_SIMILARITY:
+                        # Search results can lag, so confirm the live state with a direct check.
+                        status, how = await source.check(hit.handle), "search"
+                        break
+        return AccountMatch(platform=source.platform, how=how, status=status)  # type: ignore[arg-type]
+
+    def _record(self, run: _Run, lookup: NameLookup) -> None:
+        """Add the lookup to the capture and note its result in the log."""
+        capture = run.capture
+        capture.lookups.append(lookup)
+        capture.names_looked_up = len(capture.lookups)
+        capture.live_found = sum(
+            1 for known in capture.lookups if any(account.status.is_live for account in known.accounts)
+        )
+        states = ", ".join(
+            f"{account.platform} {state_label(account.status)}"
+            + (f" {account.status.url}" if account.status.found else "")
+            for account in lookup.accounts
+        )
+        self._note(run, f"lookup {lookup.name}{_order_suffix(lookup)}: {states}")
+
+    def _lookup_reading(self, capture: OcrCapture, lookup: NameLookup, confidence: float) -> OcrReading:
+        """A lookup as an ``OcrReading``: the feed line, with the lookup results as its live checks."""
+        how = "looked up while capturing" if lookup.source == "live" else "looked up by the search step"
+        return OcrReading(
+            reading_id=str(uuid4()),
+            watch_id=capture.capture_id,
+            platform=capture.platform,
+            channel_login=capture.channel_login,
+            session_id=f"{capture.channel_login}:{lookup.at.date().isoformat()}",
+            captured_at=lookup.at,
+            text=lookup.line or lookup.name,
+            confidence=confidence,
+            region=capture.region,
+            agent_status="completed",
+            agent_summary=f"Feed capture: {lookup.name}{_order_suffix(lookup)}, {how} by name.",
+            live_checks=[account.status for account in lookup.accounts],
+            updated_at=lookup.at,
+        )
+
+    async def _publish(self, run: _Run, lookup: NameLookup, confidence: float) -> None:
+        """One ``OcrReading`` per lookup, to the recent buffer and through Kafka."""
+        reading = self._lookup_reading(run.capture, lookup, confidence)
+        if self._remember is not None:
+            self._remember(reading)
+        if self._publisher is None:
+            return
+        try:
+            await self._publisher.publish(reading)
+        except Exception:
+            # A Kafka failure must not stop the capture; the lookup is in the capture file.
+            logger.exception("Failed to publish OCR capture lookup %s to Kafka", reading.reading_id)
+
     # -- auto clip ------------------------------------------------------------
 
     async def _own_category(self, run: _Run) -> str:
@@ -747,9 +724,7 @@ class OcrCaptureManager:
         """Clip each account of ``lookup`` that is live in the scanned channel's category."""
         capture = run.capture
         live = [account for account in lookup.accounts if account.status.is_live]
-        if not live:
-            return
-        if self._clip is None:
+        if not live or self._clip is None:
             return
         category = await self._own_category(run)
         for account in live:
@@ -783,15 +758,7 @@ class OcrCaptureManager:
     async def _search(self, run: _Run, request: CaptureSearchRequest) -> None:
         capture = run.capture
         try:
-            analysis = await self.analysis(capture.capture_id)
-            if request.only_same_line:
-                wanted = [(row.name, row.order, row.line) for row in analysis.same_line]
-            else:
-                wanted = [
-                    (row.name, "", "")
-                    for row in analysis.names
-                    if request.include_on_screen or row.kind == "feed"
-                ]
+            wanted = _names_to_search(await self.analysis(capture.capture_id), request)
             known = {lookup.name.lower() for lookup in capture.lookups}
             todo = [item for item in wanted[: request.max_names] if item[0].lower() not in known]
             lookups = await asyncio.gather(*(self._lookup(name, order, line, "search") for name, order, line in todo))
@@ -835,6 +802,7 @@ class OcrCaptureManager:
 
     async def _agent(self, run: _Run) -> None:
         capture = run.capture
+        # What the capture is left with if the task is cancelled mid-run.
         outcome = AgentOutcome(status="failed", error="CancelledError")
         try:
             lines = recurring_lines(await self._samples(run), MAX_TEXT_CHARS)
@@ -858,3 +826,52 @@ class OcrCaptureManager:
             capture.updated_at = datetime.now(UTC)
             if capture.capture_id in self._runs:
                 self._persist(capture)
+
+    # -- stream and image helpers ---------------------------------------------
+
+    async def _stream_url(self, platform: str, channel_login: str, settings: Settings) -> str:
+        return await self._resolve(
+            live_page_url(platform, channel_login),
+            settings.ocr_capture_stream_quality,
+            settings.ocr_resolve_timeout_seconds,
+        )
+
+    async def _cropped(self, image: bytes, box: Box) -> bytes:
+        return await asyncio.to_thread(self._crop, image, box)
+
+    # -- storage --------------------------------------------------------------
+
+    def _persist(self, capture: OcrCapture) -> None:
+        self._store.save(capture)
+
+    def _append(self, run: _Run, entry: CaptureLogEntry) -> None:
+        if run.log is not None:
+            run.log.append(entry)
+        self._store.append_log(run.capture.capture_id, entry)
+
+    def _note(self, run: _Run, text: str) -> None:
+        self._append(run, CaptureLogEntry(kind="note", at=datetime.now(UTC), text=text))
+
+    async def _entries(self, run: _Run) -> list[CaptureLogEntry]:
+        return await asyncio.to_thread(self._store.read_log, run.capture.capture_id)
+
+    async def _samples(self, run: _Run) -> list[OcrCaptureSample]:
+        if run.samples is not None:
+            return list(run.samples)
+        return samples_of(await self._entries(run))
+
+    # -- background tasks -----------------------------------------------------
+
+    def _spawn(self, run: _Run, coroutine: Awaitable[None], name: str) -> None:
+        """Run a lookup, search or agent step beside the capture, tied to its run."""
+        task = asyncio.ensure_future(coroutine)
+        task.set_name(name)
+        run.side_tasks.add(task)
+        task.add_done_callback(run.side_tasks.discard)
+
+    async def _cancel_side_tasks(self, run: _Run) -> None:
+        await cancel_and_wait([task for task in run.side_tasks if not task.done()])
+
+    async def _cancel(self, run: _Run) -> None:
+        tasks = [task for task in (run.task, *run.side_tasks) if task is not None and not task.done()]
+        await cancel_and_wait(tasks)

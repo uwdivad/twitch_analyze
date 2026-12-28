@@ -1,52 +1,17 @@
 import React from 'react';
 
-import { vodExportUrl } from '../../api/vods';
-import type { VodAnalysis, VodAnalysisJob } from '../../types';
 import { formatOffset } from '../../utils/format';
+import { formatDay } from '../shared/format';
 import { VodActivityBar } from './VodActivityBar';
 import { VodForm } from './VodForm';
+import { VodJobStatus } from './VodJobStatus';
 import { VodPeakList } from './VodPeakList';
 import { VodPlayer, type VodPlayerHandle } from './VodPlayer';
+import { VodRecentList } from './VodRecentList';
+import { VodSidePanel } from './VodSidePanel';
 import { isActiveVodStatus, useVodAnalysis } from './useVodAnalysis';
+import { vodChannelName, vodTitle } from './vodFormat';
 import './vod.css';
-
-const BUCKET_OPTIONS = [5, 10, 15, 30, 60, 120, 300];
-
-function jobProgress(job: VodAnalysisJob): { text: string; ratio: number | null } {
-  switch (job.status) {
-    case 'queued':
-      return { text: 'queued: waiting for a free worker…', ratio: null };
-    case 'fetching': {
-      const ratio = job.duration_seconds > 0 ? job.last_offset_seconds / job.duration_seconds : null;
-      return {
-        text: `fetching: fetched ${job.fetched_comments.toLocaleString()} comments · ${formatOffset(
-          job.last_offset_seconds
-        )} / ${formatOffset(job.duration_seconds)}`,
-        ratio
-      };
-    }
-    case 'ingesting':
-      return {
-        text: `ingesting: stored ${job.stored_comments.toLocaleString()} / ${job.fetched_comments.toLocaleString()}`,
-        ratio: job.fetched_comments > 0 ? job.stored_comments / job.fetched_comments : null
-      };
-    case 'analyzing':
-      return { text: 'analyzing: detecting peaks…', ratio: null };
-    default:
-      return { text: job.status, ratio: null };
-  }
-}
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? ''
-    : new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }).format(date);
-}
-
-function channelName(analysis: VodAnalysis): string {
-  return analysis.channel_display_name || analysis.channel_login || 'unknown channel';
-}
 
 type VodViewProps = {
   // Feature flags from Settings; the backend rejects the actions when off.
@@ -59,6 +24,7 @@ export const VodView = React.memo(function VodView({ canAnalyze, canLabel }: Vod
   const vod = useVodAnalysis();
   const { job, analysis, activity } = vod;
   const playerRef = React.useRef<VodPlayerHandle | null>(null);
+  // The player's position, reported by VodPlayer twice a second while it plays.
   const [currentTime, setCurrentTime] = React.useState(0);
 
   const handleSeek = React.useCallback((seconds: number) => {
@@ -81,18 +47,11 @@ export const VodView = React.memo(function VodView({ canAnalyze, canLabel }: Vod
     setCurrentTime(0);
   }, [videoId]);
 
-  const isActive = isActiveVodStatus(job?.status);
-  const progress = job && isActive ? jobProgress(job) : null;
+  const jobIsActive = isActiveVodStatus(job?.status);
   const jobError = job?.status === 'failed' ? job.error || job.detail || 'VOD analysis failed' : '';
   const analysisFailed = analysis?.status === 'failed';
-  const showAnalysis = !!analysis && !analysisFailed;
   // Prefer what the backend actually returned: it may clamp the requested size.
   const selectedBucket = activity?.bucket_seconds ?? vod.bucketSeconds ?? analysis?.bucket_seconds ?? 0;
-  // Sizes below this would produce more than ~3600 buckets; the backend rejects or clamps them.
-  const minBucketSeconds = Math.ceil((analysis?.duration_seconds ?? 0) / 3600);
-  const bucketOptions = selectedBucket && !BUCKET_OPTIONS.includes(selectedBucket)
-    ? [...BUCKET_OPTIONS, selectedBucket].sort((a, b) => a - b)
-    : BUCKET_OPTIONS;
 
   return (
     <section className="vod-view">
@@ -110,27 +69,7 @@ export const VodView = React.memo(function VodView({ canAnalyze, canLabel }: Vod
         </p>
       )}
 
-      {progress && job ? (
-        <div className="vod-status card" role="status" aria-live="polite">
-          <div className="vod-status-line">
-            <span className="vod-status-dot" aria-hidden="true" />
-            <span className="vod-mono">{progress.text}</span>
-          </div>
-          <div
-            className={`vod-progress${progress.ratio === null ? ' is-indeterminate' : ''}`}
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={progress.ratio === null ? undefined : Math.round(Math.min(1, progress.ratio) * 100)}
-          >
-            <div
-              className="vod-progress-fill"
-              style={progress.ratio === null ? undefined : { width: `${Math.min(1, Math.max(0, progress.ratio)) * 100}%` }}
-            />
-          </div>
-          {job.detail ? <p className="vod-status-detail muted">{job.detail}</p> : null}
-        </div>
-      ) : null}
+      {job && jobIsActive ? <VodJobStatus job={job} /> : null}
 
       {vod.error ? (
         <div className="vod-error" role="alert">
@@ -148,13 +87,13 @@ export const VodView = React.memo(function VodView({ canAnalyze, canLabel }: Vod
         </div>
       ) : null}
 
-      {showAnalysis && analysis ? (
+      {analysis && !analysisFailed ? (
         <>
           <div className="vod-meta">
-            <h2 className="vod-title">{analysis.title || `VOD ${analysis.video_id}`}</h2>
+            <h2 className="vod-title">{vodTitle(analysis)}</h2>
             <p className="muted">
-              {channelName(analysis)}
-              {analysis.video_created_at ? ` · ${formatDate(analysis.video_created_at)}` : ''}
+              {vodChannelName(analysis)}
+              {analysis.video_created_at ? ` · ${formatDay(analysis.video_created_at)}` : ''}
               {analysis.duration_seconds ? ` · ${formatOffset(analysis.duration_seconds)}` : ''}
             </p>
           </div>
@@ -187,123 +126,23 @@ export const VodView = React.memo(function VodView({ canAnalyze, canLabel }: Vod
               )}
             </div>
 
-            <aside className="vod-side card">
-              <div className="vod-stats">
-                <div className="stat vod-stat">
-                  <span className="vod-stat-label">Messages</span>
-                  <strong className="vod-stat-value">{analysis.message_count.toLocaleString()}</strong>
-                </div>
-                <div className="stat vod-stat">
-                  <span className="vod-stat-label">Unique chatters</span>
-                  <strong className="vod-stat-value">{analysis.unique_chatter_count.toLocaleString()}</strong>
-                </div>
-                <div className="stat vod-stat">
-                  <span className="vod-stat-label">Peaks</span>
-                  <strong className="vod-stat-value">{analysis.peaks.length.toLocaleString()}</strong>
-                </div>
-              </div>
-
-              <label className="vod-side-field">
-                <span className="vod-stat-label">Bucket size</span>
-                <select
-                  className="field"
-                  value={selectedBucket || ''}
-                  onChange={(event) => vod.setBucketSeconds(Number(event.target.value))}
-                >
-                  {bucketOptions.map((seconds) => (
-                    <option key={seconds} value={seconds} disabled={seconds < minBucketSeconds}>
-                      {seconds < 60 ? `${seconds} s` : `${seconds / 60} min`}
-                      {seconds === analysis.bucket_seconds ? ' (default)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              {canLabel ? (
-              <div className="vod-label-action">
-                <button
-                  type="button"
-                  className={`btn btn-primary${vod.isLabeling ? ' is-busy' : ''}`}
-                  onClick={() => void vod.label()}
-                  disabled={vod.isLabeling || analysis.peaks.length === 0 || analysis.status !== 'completed'}
-                  aria-busy={vod.isLabeling}
-                >
-                  {vod.isLabeling ? 'Labeling…' : 'Label peaks with AI'}
-                </button>
-                {analysis.label_model ? (
-                  <span className="muted vod-small">Labeled by {analysis.label_model}</span>
-                ) : null}
-              </div>
-              ) : null}
-
-              <div className="vod-export">
-                <span className="vod-stat-label">Export</span>
-                <div className="vod-export-actions">
-                  <a
-                    className="btn"
-                    href={vodExportUrl(analysis.video_id, 'json', selectedBucket)}
-                    download
-                    title="Analysis, peaks and activity at the selected bucket size"
-                  >
-                    JSON
-                  </a>
-                  <a
-                    className="btn"
-                    href={vodExportUrl(analysis.video_id, 'csv')}
-                    download
-                    title="One row per peak, for spreadsheets"
-                  >
-                    Peaks CSV
-                  </a>
-                </div>
-              </div>
-
-              <RecentList recent={vod.recent} activeId={analysis.video_id} onOpen={vod.open} />
-            </aside>
+            <VodSidePanel
+              analysis={analysis}
+              selectedBucket={selectedBucket}
+              canLabel={canLabel}
+              isLabeling={vod.isLabeling}
+              recent={vod.recent}
+              onBucketChange={vod.setBucketSeconds}
+              onLabel={vod.label}
+              onOpen={vod.open}
+            />
           </div>
         </>
       ) : (
         <div className="vod-idle">
-          <RecentList recent={vod.recent} activeId={null} onOpen={vod.open} />
+          <VodRecentList recent={vod.recent} activeId={null} onOpen={vod.open} />
         </div>
       )}
     </section>
   );
 });
-
-type RecentListProps = {
-  recent: VodAnalysis[];
-  activeId: string | null;
-  onOpen: (videoId: string) => Promise<void>;
-};
-
-function RecentList({ recent, activeId, onOpen }: RecentListProps) {
-  return (
-    <div className="vod-recent">
-      <h3 className="vod-stat-label">Recent analyses</h3>
-      {recent.length === 0 ? (
-        <p className="muted vod-small">No VODs analyzed yet.</p>
-      ) : (
-        <ul>
-          {recent.map((item) => (
-            <li key={item.video_id}>
-              <button
-                type="button"
-                className={`vod-recent-row${item.video_id === activeId ? ' is-active' : ''}`}
-                onClick={() => void onOpen(item.video_id)}
-              >
-                <span className="vod-recent-title">{item.title || `VOD ${item.video_id}`}</span>
-                <span className="muted vod-small">
-                  {channelName(item)}
-                  {item.video_created_at ? ` · ${formatDate(item.video_created_at)}` : ''}
-                  {` · ${(item.peaks?.length ?? 0).toLocaleString()} peaks`}
-                  {item.status !== 'completed' ? ` · ${item.status}` : ''}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}

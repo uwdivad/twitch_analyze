@@ -18,6 +18,7 @@ __all__ = [
     "build_live_url_command",
     "crop_filter",
     "grab_frame",
+    "live_input_args",
     "live_page_url",
     "resolve_live_url",
 ]
@@ -38,9 +39,9 @@ def crop_filter(region: OcrRegion) -> str:
     return f"crop=iw*{region.w:.5f}:ih*{region.h:.5f}:iw*{region.x:.5f}:ih*{region.y:.5f}"
 
 
-def build_frame_command(stream_url: str, region: OcrRegion | None = None) -> list[str]:
-    """One frame to stdout: PNG of the cropped region, or a JPEG of the full frame."""
-    command = [
+def live_input_args(stream_url: str) -> list[str]:
+    """The start of every ffmpeg command here: quiet, no stdin, reading the live playlist."""
+    return [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
@@ -51,10 +52,12 @@ def build_frame_command(stream_url: str, region: OcrRegion | None = None) -> lis
         "-1",
         "-i",
         stream_url,
-        "-frames:v",
-        "1",
-        "-an",
     ]
+
+
+def build_frame_command(stream_url: str, region: OcrRegion | None = None) -> list[str]:
+    """One frame to stdout: PNG of the cropped region, or a JPEG of the full frame."""
+    command = [*live_input_args(stream_url), "-frames:v", "1", "-an"]
     if region is not None:
         command += ["-vf", crop_filter(region), "-c:v", "png"]
     else:

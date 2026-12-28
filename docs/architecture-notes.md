@@ -118,14 +118,18 @@ The backend serializes queries through the shared ClickHouse client because `cli
 
 In Docker Compose, ClickHouse data is stored in the named volume `clickhouse-data` mounted at `/var/lib/clickhouse`. This keeps local analytical data across container recreation unless Compose volumes are explicitly removed.
 
-Likely tables:
+Tables (`sql/init-clickhouse.sql`):
 
-- `channels`
-- `stream_sessions`
-- `chat_messages`
-- `chat_interval_stats`
+- `chat_messages` (live chat and imported VOD chat, told apart by `source`)
 - `chat_summaries`
+- `stream_transcript_segments` (audio transcription, written by the transcript worker)
+- `stream_ocr_readings` (`ReplacingMergeTree(updated_at)`; each reading is written twice and the newest row wins)
 - `vod_analyses` (one row per analyzed VOD, `ReplacingMergeTree(updated_at)` ordered by `video_id`, peaks stored as JSON)
+- `channels` and `stream_sessions` (created but not written yet)
+
+`chat_interval_stats` is a planned rollup table and does not exist yet.
+
+The backend's column lists and the DDL it applies at startup for tables added after the first release live in `backend/app/storage/clickhouse_schema.py`. The init SQL only runs on a fresh volume, so a new table or column needs both.
 
 The `chat_messages` table should be append-only and optimized around channel/session/time queries. A likely ordering key is:
 
@@ -144,6 +148,28 @@ The `chat_messages.source` column (`LowCardinality(String) DEFAULT 'live'`) sepa
 Since the analysis reads the chat back from ClickHouse, the service waits after producing. It calls `flush()` on the shared Kafka producer, then polls `uniqExact(message_id)` for the VOD session until the stored count stops changing and reaches at least 98% of the fetched count (`VOD_CATCHUP_*` settings, 15 min timeout). A catch-up timeout is recorded as a failed analysis. Re-submitting that VOD skips the fetch and only waits again. Any other failure re-fetches.
 
 Chat replay comes from Twitch's undocumented web GQL API (`VideoCommentsByOffsetOrCursor` persisted query, paged by cursor). That API can change or start rejecting clients without notice. The endpoint, `Client-Id` and query hash are therefore settings (`TWITCH_GQL_URL`, `TWITCH_GQL_CLIENT_ID`, `TWITCH_GQL_COMMENTS_QUERY_HASH`), and all GQL-shape knowledge lives in `app/ingestion/vod_replay.py`. As of 2026-09, the browser web client id fails Twitch's integrity check on cursor pages after the first page. The default is the client id TwitchDownloader uses, which does not. Treat this path as best-effort, not a guaranteed data source.
+
+## Other Kafka Topics
+
+Two more topics follow the same produce, consume in batches, insert, then commit pattern. Each has its own consumer process, and all three consumers share one loop (`backend/app/workers/batch_consumer.py`).
+
+| Topic | Producer | Consumer | Table |
+| --- | --- | --- | --- |
+| `twitch.chat.messages` | API ingest and VOD import | `clickhouse_consumer` | `chat_messages` |
+| `twitch.stream.transcripts` | audio capture worker and timed transcription jobs | `transcript_consumer` | `stream_transcript_segments` |
+| `twitch.stream.ocr` | OCR watches and feed captures in the API process | `ocr_consumer` | `stream_ocr_readings` |
+
+## Features Outside The Chat Pipeline
+
+Three features do not store chat and so do not go through Kafka or ClickHouse at all.
+
+- **Clips** are files. `ClipService` resolves an HLS playlist with streamlink, picks segments (the tail of the in-progress VOD, or everything the live playlist lists for "Clip now") and has ffmpeg copy them into an MP4 without re-encoding. The MP4 and a JSON sidecar in `CLIP_OUTPUT_DIR` are the only record, reloaded at startup.
+- **Stream status** (the Streams view) is a read-through lookup. `StreamStatusService` asks Twitch, Kick and YouTube concurrently without API keys and keeps a short per-handle cache. One failing platform becomes that platform's error entry, never a failed request.
+- **OCR capture samples** are files (`<OCR_DATA_DIR>/captures/<id>.jsonl`), as in the notebook the feature came from. Only the name lookups a capture makes are published to `twitch.stream.ocr`.
+
+OCR watches and captures run as asyncio tasks inside the API process, like VOD and clip jobs. streamlink and ffmpeg are started with `subprocess` in threads because uvicorn's Windows event loop has no asyncio subprocess support.
+
+Two modules check whether a channel is live, on purpose. `services/stream_status.py` serves the Streams view (one lookup, cached, returns `PlatformStatus` with player details). `ingestion/live_status.py` serves the OCR agent and captures (per-platform sources with `check` and `search`, never raise, validate the handle first because the name came from untrusted on-screen text).
 
 ## Realtime Frontend
 

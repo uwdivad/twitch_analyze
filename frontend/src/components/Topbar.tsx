@@ -1,3 +1,4 @@
+import React from 'react';
 import { Settings } from 'lucide-react';
 
 import type { Theme } from '../hooks/useTheme';
@@ -22,7 +23,8 @@ const VIEW_OPTIONS: ReadonlyArray<{ value: AppView; label: string }> = [
   { value: 'ocr', label: 'OCR' }
 ];
 
-export function Topbar({ socketState, view, onViewChange, theme, onToggleTheme }: TopbarProps) {
+// Memoized: App re-renders on every live-message flush and these props rarely change.
+export const Topbar = React.memo(function Topbar({ socketState, view, onViewChange, theme, onToggleTheme }: TopbarProps) {
   return (
     <header className="topbar">
       <div className="topbar-inner">
@@ -70,4 +72,4 @@ export function Topbar({ socketState, view, onViewChange, theme, onToggleTheme }
       </div>
     </header>
   );
-}
+});

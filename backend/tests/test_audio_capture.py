@@ -104,7 +104,7 @@ async def test_transcribe_and_publish_publishes_failed_segment_when_transcriptio
     assert segment.transcript_text == ""
     assert segment.channel_login == "example"
     assert segment.session_id == "example:2026-05-07"
-    assert segment.audio_path == "/tmp/audio/example/20260507T153000Z.wav"
+    assert segment.audio_path == str(Path("/tmp/audio/example/20260507T153000Z.wav"))
     assert segment.model == "gpt-4o-mini-transcribe"
 
 

@@ -816,3 +816,63 @@ cd frontend && npm run build
 cd backend && PYTHONPATH=. pytest tests/test_ocr_capture.py tests/test_clips.py
 cd frontend && npm run build
 ```
+
+## 2026-12-27 - Readability Refactor And Documentation Refresh
+
+### Reason
+
+Several files had grown past the point where they could be read top to bottom (`routes.py` about 1190 lines, `clickhouse.py` about 1100, `ocr_capture.py` about 870, `App.tsx` about 560), some logic existed in two or three copies, and parts of the docs no longer matched the code.
+
+### Change
+
+No route, response, Kafka payload, table, setting or stored file format changed.
+
+Backend:
+
+- `app/api/routes.py` is now the package `app/api/routes/`: one module per feature plus `deps.py`. `__init__.py` re-exports every route function and dependency, so `from app.api import routes` works as before. The route table (54 routes: path, methods, status code, response model, dependencies, order) is identical.
+- `app/storage/clickhouse.py` is sectioned by feature. Every statement goes through `_query`, `_insert` or `_command` under the one lock. Column lists and runtime DDL moved to `app/storage/clickhouse_schema.py`; the top-chatter and top-emote SQL exists once; `summary_context` is split into named helpers.
+- `ClickHouseConsumerWorker` now subclasses `BatchConsumerWorker`, so the chat, transcript and OCR consumers share one loop.
+- `app/workers/audio_capture.py`: the two capture methods share `_capture_pipeline`, and three copies of the chunk loop became `_process_chunks`.
+- `app/services/vod_peaks.py` (new) holds the pure peak maths and labels; `vod_analysis.py` keeps the job and the OpenAI labelling and re-exports the moved names.
+- `app/services/ocr_capture_store.py` (new) holds the capture files (`CaptureStore`). The capture loop is split into `_next_frame`, `_check_gate`, `_read_sample` and friends; the watch debounce is `_Debounce`.
+- Smaller clean-ups in `clips.py`, `stream_status.py`, `irc.py`, `vod_replay.py`, `frame_grab.py`, `frame_stream.py`, `kafka.py`, `config.py` and the shutdown code in `main.py`.
+
+Frontend:
+
+- `App.tsx` is a thin shell (about 125 lines). The Live dashboard moved to `features/live/` (`useLiveDashboard`, `useTranscriptionJob`, `LiveView`).
+- The VODs, Clips, Streams, OCR and Settings views and `react-markdown` are lazy chunks, preloaded when the browser is idle. Initial JavaScript went from 785 kB (233 kB gzip) in one chunk to about 576 kB (174 kB gzip); initial CSS from 54 kB to 24 kB.
+- Large components were split into smaller files in their feature folders. `features/shared/` holds the polling hook, storage, error and date helpers that several features had copied.
+- `api/client.ts` has one `apiFetch` that every call goes through.
+
+Docs: `README.md` (OCR, Settings, Clip now, project map), `AGENTS.md`, `CLAUDE.md`, `docs/architecture-notes.md` (tables, the other Kafka topics, features outside the chat pipeline), `docs/project-flow.md` (feed capture, clip and stream status flows; summaries drawn as on-demand), `docs/llm-summary-flow.md`, the GCP docs (Kafka runs in KRaft mode, no Zookeeper), `k8s/local/README.md` (what the manifests do not cover), `.env.example` (`KICK_API_URL`, `YOUTUBE_BASE_URL`). `docs/ui-ux-analysis.md` is marked as a historical review.
+
+### Result
+
+Behavior differences, all small:
+
+- **Fixed:** deleting a clip did not send `X-API-Key`, so with `API_AUTH_TOKEN` set it answered 401. It now goes through `apiFetch` like every other call.
+- **Fixed:** `test_audio_capture.py` compared a path with forward slashes and failed on Windows.
+- A render error or failed chunk load inside a lazy view now shows "This view could not be loaded" in the shell instead of blanking the app.
+- The chat consumer's Kafka start-retry warning now reads "retrying ClickHouse consumer start" (was "retrying consumer start"). Route log records come from `app.api.routes.<module>` instead of `app.api.routes`.
+
+Noticed and left alone (not changed here):
+
+- `AudioCaptureWorker` uses asyncio subprocesses, which uvicorn's Windows event loop does not support, so timed transcription from the API is expected to fail on Windows. If its ffmpeg fails to start, the streamlink process it already started is not terminated.
+- A malformed `tmi-sent-ts` or `emotes` IRC tag raises and drops the IRC connection (it reconnects) instead of skipping one line.
+- A VOD over `VOD_MAX_COMMENTS` fails only after up to one page past the limit has already been published.
+- Clips and OCR polling stop after 5 consecutive failures until the view is reopened; there is no retry button.
+- The transcript, OCR and VOD DDL exists both in `sql/init-clickhouse.sql` and `clickhouse_schema.py` and must be kept in step by hand.
+
+### Verification
+
+```bash
+cd backend && PYTHONPATH=. pytest      # 490 passed (was 489 passed, 1 failed)
+cd frontend && npm run build           # tsc + vite clean, no chunk-size warning
+```
+
+- Route table compared before and after the split: identical.
+- Old and new `detect_peaks`, `build_peak_label` and `choose_bucket_seconds` compared on several thousand random inputs: identical.
+- Old (`git show HEAD:`) and new `ClickHouseRepository` run side by side against the local database (565k chat rows, stored VOD analyses and OCR readings): 20 queries covering recent messages, volumes, totals, top lists, summary context, VOD activity and peak context, and OCR readings returned identical results.
+- An independent read-through of the backend diff against `HEAD` found no behavior change beyond the log wording above.
+- Backend on port 8001 (ingestion off, isolated data directories) with Vite on 5174: Live, VODs (a stored analysis opened), Clips, Streams, OCR (both modes) and Settings rendered with real data; no failed API calls and no app console errors.
+- Not exercised live: a new VOD import, a clip, an OCR watch or capture, and transcription. Those paths are covered by the unit tests and the diff review only.

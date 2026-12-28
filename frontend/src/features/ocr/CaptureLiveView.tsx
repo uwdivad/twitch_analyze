@@ -2,19 +2,13 @@ import React from 'react';
 
 import { loadCaptureFrame } from '../../api/ocr';
 import type { OcrCapture, OcrCaptureFrame } from '../../types';
+import { formatClock, formatPercent } from '../shared/format';
 import { isCaptureActive } from './useOcrCaptures';
 
 // How many past frames' text stays listed under the current one.
 const HISTORY_ROWS = 12;
 // Only data URLs made by the backend are put into <img src>.
 const IMAGE_PREFIX = 'data:image/jpeg;base64,';
-
-function clock(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? ''
-    : new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(date);
-}
 
 type CaptureLiveViewProps = {
   capture: OcrCapture;
@@ -96,8 +90,8 @@ export function CaptureLiveView({ capture }: CaptureLiveViewProps) {
   }
 
   const caption = frame.skipped
-    ? `${clock(frame.at)} · not read: no match number on screen`
-    : `${clock(frame.at)} · sample #${frame.n} · ${Math.round(frame.confidence * 100)}% confidence`;
+    ? `${formatClock(frame.at)} · not read: no match number on screen`
+    : `${formatClock(frame.at)} · sample #${frame.n} · ${formatPercent(frame.confidence)} confidence`;
 
   return (
     <section className="ocr-section">
@@ -135,7 +129,7 @@ export function CaptureLiveView({ capture }: CaptureLiveViewProps) {
               <ul className="ocr-live-history">
                 {history.map((row) => (
                   <li key={row.seq}>
-                    <span className="muted">{clock(row.at)} #{row.n}</span> {row.lines.join(' / ')}
+                    <span className="muted">{formatClock(row.at)} #{row.n}</span> {row.lines.join(' / ')}
                   </li>
                 ))}
               </ul>

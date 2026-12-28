@@ -13,7 +13,7 @@ flowchart LR
     api[FastAPI Query API]
     realtime[FastAPI Realtime SSE]
     react[React Dashboard]
-    llm[Optional LLM Summary Worker]
+    llm[OpenAI<br/>on-demand summaries]
     console[Redpanda Console]
     prometheus[Prometheus]
     grafana[Grafana]
@@ -26,8 +26,8 @@ flowchart LR
     consumer -->|batched inserts| clickhouse
     console -.->|inspect topics/messages<br/>offsets + consumer groups| kafka
 
-    kafka -.->|future consumer| llm
-    llm -.->|interval summaries| clickhouse
+    api -.->|bounded chat context<br/>when the user asks| llm
+    llm -.->|Markdown summary<br/>saved to chat_summaries| api
 
     clickhouse -->|historical queries| api
     caddy -->|/api + /health| api
@@ -168,7 +168,7 @@ erDiagram
     }
 ```
 
-Current implementation writes `chat_messages`, `chat_summaries` and `vod_analyses`. `channels`, `stream_sessions` and `chat_interval_stats` describe the intended model for later persistence and rollup work. `chat_messages.source` is `live` for ingested chat and `vod` for imported chat replay. Live dashboard queries filter `source='live'`. VOD rows use `session_id = vod:<video_id>` and keep the original air time in `event_ts`.
+Current implementation writes `chat_messages`, `chat_summaries`, `vod_analyses`, `stream_transcript_segments` and `stream_ocr_readings` (the last two are not drawn above; their columns are in `backend/app/storage/clickhouse_schema.py`). `channels` and `stream_sessions` exist as empty tables and `chat_interval_stats` is not created yet; the three describe the intended model for later persistence and rollup work. `chat_messages.source` is `live` for ingested chat and `vod` for imported chat replay. Live dashboard queries filter `source='live'`. VOD rows use `session_id = vod:<video_id>` and keep the original air time in `event_ts`.
 
 ## VOD Analysis Flow
 
@@ -238,6 +238,108 @@ sequenceDiagram
     loop while a watch is enabled
         UI->>API: GET /api/ocr/watches, /api/ocr/readings
         API->>CH: stored readings (merged with the in-memory recent buffer)
+    end
+```
+
+## OCR Feed Capture Flow
+
+```mermaid
+sequenceDiagram
+    participant UI as OcrCaptureForm / OcrCapturePanel
+    participant API as FastAPI /api/ocr/captures
+    participant Loop as OcrCaptureManager task
+    participant FF as ffmpeg (one long-lived process)
+    participant OCR as RapidOCR (local)
+    participant Sites as Twitch / Kick / YouTube
+    participant Files as captures/<id>.jsonl + .json
+    participant Kafka as Kafka twitch.stream.ocr
+    participant Clips as Live-buffer clip
+
+    UI->>API: POST /api/ocr/captures {channel, region, gate, minutes}
+    API->>Loop: start capture task (202)
+    loop every interval_seconds until the deadline
+        FF-->>Loop: PNG of region + match-number area
+        opt match gate on
+            Loop->>OCR: read the match number (every gate interval)
+            Note over Loop: no number for 3 checks = paused, frames skipped
+        end
+        Loop->>OCR: read the region
+        Loop->>Files: append the sample
+        Loop->>Loop: NameTracker: name seen in 2 samples?
+    end
+    Loop->>Sites: check exact handle, then search (once per name and platform)
+    Loop->>Files: save the lookup on the capture
+    Loop->>Kafka: one OcrReading per lookup (watch_id = capture id)
+    opt auto_clip and live on Twitch in the same category
+        Loop->>Clips: start_live_clip
+    end
+    loop while the capture runs
+        UI->>API: GET /api/ocr/captures/{id}, /frame
+    end
+    UI->>API: GET /analysis, POST /search, POST /agent (on demand)
+```
+
+## Clip Flow
+
+```mermaid
+sequenceDiagram
+    participant UI as ClipsView (React)
+    participant API as FastAPI /api/clips
+    participant Svc as ClipService
+    participant GQL as Twitch web GQL
+    participant SL as streamlink
+    participant CDN as HLS playlist
+    participant FF as ffmpeg
+    participant Disk as CLIP_OUTPUT_DIR
+
+    UI->>API: POST /api/clips {channel, mode, duration_minutes}
+    API-->>UI: 202 job
+    API->>Svc: background task
+    alt mode = vod (Save clip)
+        Svc->>GQL: live stream + newest ARCHIVE video
+        Svc->>SL: --stream-url for the VOD
+        Svc->>CDN: fetch playlist, keep the tail segments
+    else mode = live (Clip now)
+        Svc->>SL: --stream-url for the live channel
+        Svc->>CDN: fetch playlist, keep every listed segment (~30 s)
+    end
+    Svc->>Disk: write <job_id>.m3u8
+    Svc->>FF: -c copy with -progress
+    FF->>Disk: <job_id>.part, renamed to <job_id>.mp4
+    Svc->>Disk: <job_id>.json sidecar
+    loop while a job is active
+        UI->>API: GET /api/clips
+    end
+    UI->>API: GET /api/clips/{id}/download
+```
+
+Clips never touch Kafka or ClickHouse: they are files, not chat data.
+
+## Stream Status Flow
+
+```mermaid
+sequenceDiagram
+    participant UI as StreamsView (React)
+    participant API as FastAPI /api/streams/status
+    participant Svc as StreamStatusService
+    participant T as Twitch web GQL
+    participant K as kick.com/api/v2/channels
+    participant Y as youtube.com/@handle/live
+
+    UI->>API: GET ?name=...&twitch=&kick=&youtube=
+    API->>Svc: lookup(name, overrides)
+    par one check per platform, each behind a TTL cache
+        Svc->>T: user.stream
+    and
+        Svc->>K: channel JSON
+    and
+        Svc->>Y: /live page
+    end
+    Svc-->>API: three PlatformStatus entries (live, offline, not_found or error)
+    API-->>UI: StreamStatusResponse
+    UI->>UI: one card per platform, live players embedded muted
+    loop every 60 s while the tab is visible
+        UI->>API: GET /api/streams/status
     end
 ```
 

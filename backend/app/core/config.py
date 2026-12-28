@@ -34,6 +34,10 @@ ENV_ONLY_SETTINGS = frozenset(
 )
 
 
+def _split_csv(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -159,22 +163,22 @@ class Settings(BaseSettings):
 
     @property
     def channel_logins(self) -> list[str]:
-        return [part.strip().lower() for part in self.twitch_channels.split(",") if part.strip()]
+        return [login.lower() for login in _split_csv(self.twitch_channels)]
 
     @property
     def audio_channel_logins(self) -> list[str]:
         channels = self.audio_capture_channels or self.twitch_channels
-        return [part.strip().lower() for part in channels.split(",") if part.strip()]
+        return [login.lower() for login in _split_csv(channels)]
 
     @property
     def ocr_lookup_platform_list(self) -> list[str]:
         known = ("twitch", "kick", "youtube")
-        requested = [part.strip().lower() for part in self.ocr_lookup_platforms.split(",") if part.strip()]
+        requested = [platform.lower() for platform in _split_csv(self.ocr_lookup_platforms)]
         return [platform for platform in known if platform in requested]
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [part.strip() for part in self.cors_origins.split(",") if part.strip()]
+        return _split_csv(self.cors_origins)
 
     @property
     def twitch_configured(self) -> bool:

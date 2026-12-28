@@ -11,7 +11,7 @@ import type {
   OcrRegion,
   OcrWatchState
 } from '../types';
-import { API_BASE, getJson, postJson, readApiKey, readError, RequestTimeoutError } from './client';
+import { apiFetch, getJson, postJson } from './client';
 
 // Snapshot/preview resolve the stream with streamlink and run ffmpeg on the backend,
 // which takes far longer than an ordinary API call.
@@ -21,29 +21,9 @@ function watchPath(watchId: string): string {
   return `/api/ocr/watches/${encodeURIComponent(watchId)}`;
 }
 
-async function request(path: string, init: RequestInit, timeoutMs = 15_000): Promise<Response> {
-  const headers = new Headers(init.headers);
-  const apiKey = readApiKey();
-  if (apiKey) {
-    headers.set('X-API-Key', apiKey);
-  }
-  try {
-    const response = await fetch(`${API_BASE}${path}`, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) {
-      throw await readError(response);
-    }
-    return response;
-  } catch (err) {
-    if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-      throw new RequestTimeoutError();
-    }
-    throw err;
-  }
-}
-
 // Full-frame JPEG of the live stream, for drawing the watch region.
 export async function grabSnapshot(channel: string): Promise<Blob> {
-  const response = await request(
+  const response = await apiFetch(
     '/api/ocr/snapshot',
     {
       method: 'POST',
@@ -76,7 +56,7 @@ export async function createWatch(watch: NewWatch): Promise<OcrWatchState> {
 }
 
 export async function setWatchEnabled(watchId: string, enabled: boolean): Promise<OcrWatchState> {
-  const response = await request(watchPath(watchId), {
+  const response = await apiFetch(watchPath(watchId), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled })
@@ -85,7 +65,7 @@ export async function setWatchEnabled(watchId: string, enabled: boolean): Promis
 }
 
 export async function deleteWatch(watchId: string): Promise<void> {
-  await request(watchPath(watchId), { method: 'DELETE' });
+  await apiFetch(watchPath(watchId), { method: 'DELETE' });
 }
 
 export async function loadReadings(limit = 50): Promise<OcrReading[]> {
@@ -154,7 +134,7 @@ export async function loadCaptureFrame(captureId: string): Promise<OcrCaptureFra
 
 // Similarity matching over a long capture takes a while on the backend.
 export async function loadCaptureAnalysis(captureId: string): Promise<OcrCaptureAnalysis> {
-  const response = await request(capturePath(captureId, '/analysis'), {}, SAMPLE_TIMEOUT_MS);
+  const response = await apiFetch(capturePath(captureId, '/analysis'), {}, SAMPLE_TIMEOUT_MS);
   return (await response.json()) as OcrCaptureAnalysis;
 }
 
@@ -171,12 +151,12 @@ export async function runCaptureAgent(captureId: string): Promise<OcrCapture> {
 }
 
 export async function deleteCapture(captureId: string): Promise<void> {
-  await request(capturePath(captureId), { method: 'DELETE' });
+  await apiFetch(capturePath(captureId), { method: 'DELETE' });
 }
 
 // The whole log as a text file. Fetched (not linked) so the API key header is sent.
 export async function downloadCaptureLog(captureId: string): Promise<{ blob: Blob; fileName: string }> {
-  const response = await request(capturePath(captureId, '/log'), {}, SAMPLE_TIMEOUT_MS);
+  const response = await apiFetch(capturePath(captureId, '/log'), {}, SAMPLE_TIMEOUT_MS);
   const match = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '');
   return { blob: await response.blob(), fileName: match ? match[1] : `${captureId}.txt` };
 }

@@ -2,6 +2,10 @@
 
 These manifests run the project in Docker Desktop Kubernetes for production-behavior practice. Docker Compose remains the fastest day-to-day development path.
 
+## Scope
+
+The manifests cover the core chat pipeline only: Kafka, ClickHouse, the backend API, the ClickHouse consumer (`worker`), the frontend and monitoring. The newer Compose services `transcript-worker`, `ocr-worker` and `audio-capture` have no manifests here, and the backend pods have no persistent volumes for clips (`CLIP_OUTPUT_DIR`), OCR data (`OCR_DATA_DIR`) or dashboard-saved settings. Chat ingestion, analytics, summaries, VOD analysis and the Streams view work; OCR readings are not stored in ClickHouse, and clips and saved settings are lost when a backend pod restarts. Use Docker Compose for those features.
+
 ## Prerequisites
 
 Enable Kubernetes in Docker Desktop.

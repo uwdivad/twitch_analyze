@@ -19,9 +19,13 @@ from app.ingestion.media_tools import ToolFailure
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["OcrEngine", "OcrResult", "RapidOcrEngine", "group_lines", "normalize_text"]
+
 # Images whose short side is below this are upscaled to it before text detection.
 DETECTION_MIN_SIDE = 160
 MAX_INFERENCE_THREADS = 2
+
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _inference_threads() -> int:
@@ -31,10 +35,6 @@ def _inference_threads() -> int:
     else:
         available = os.cpu_count() or 1
     return max(1, min(MAX_INFERENCE_THREADS, available))
-
-__all__ = ["OcrEngine", "OcrResult", "RapidOcrEngine", "group_lines", "normalize_text"]
-
-_WHITESPACE_RE = re.compile(r"\s+")
 
 
 @dataclass(frozen=True)
@@ -100,31 +100,36 @@ class RapidOcrEngine:
         # The ONNX sessions are shared; one frame at a time keeps CPU use bounded.
         self._lock = threading.Lock()
 
-    def _read_sync(self, image: bytes) -> OcrResult:
-        with self._lock:
-            if self._engine is None:
-                try:
-                    from rapidocr import RapidOCR
-                except ImportError as exc:
-                    raise ToolFailure("The OCR engine (rapidocr) is not installed on the backend host") from exc
+    @staticmethod
+    def _load() -> Any:
+        try:
+            from rapidocr import RapidOCR
+        except ImportError as exc:
+            raise ToolFailure("The OCR engine (rapidocr) is not installed on the backend host") from exc
+        engine = RapidOCR(
+            params={
                 # RapidOCR logs every model load at INFO and every empty detection at
                 # WARNING (a blank region is normal here).
+                "Global.log_level": "error",
                 # By default RapidOCR upscales every image until its short side
                 # is 736 px, which turns a 166x54 crop into 2263x736: about 0.7 s
                 # and 680 MB peak on one core, against 50 ms with a 160 px floor.
-                self._engine = RapidOCR(
-                    params={
-                        "Global.log_level": "error",
-                        "Det.limit_type": "min",
-                        "Det.limit_side_len": DETECTION_MIN_SIDE,
-                        # onnxruntime defaults to one spinning thread per host
-                        # core, which thrashes when the process may use fewer
-                        # (CPU-limited container, small VM).
-                        "EngineConfig.onnxruntime.intra_op_num_threads": _inference_threads(),
-                        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-                    }
-                )
-                logger.info("RapidOCR engine loaded")
+                "Det.limit_type": "min",
+                "Det.limit_side_len": DETECTION_MIN_SIDE,
+                # onnxruntime defaults to one spinning thread per host
+                # core, which thrashes when the process may use fewer
+                # (CPU-limited container, small VM).
+                "EngineConfig.onnxruntime.intra_op_num_threads": _inference_threads(),
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            }
+        )
+        logger.info("RapidOCR engine loaded")
+        return engine
+
+    def _read_sync(self, image: bytes) -> OcrResult:
+        with self._lock:
+            if self._engine is None:
+                self._engine = self._load()
             output = self._engine(image)
         fragments, scores = _fragments(output)
         lines = group_lines(fragments)

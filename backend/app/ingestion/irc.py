@@ -1,3 +1,10 @@
+"""Twitch IRC (WebSocket) chat ingestion, the default mode.
+
+Reads public chat anonymously (``justinfan`` nick) or with a user token. Each tagged
+``PRIVMSG`` line is normalized into a ``ChatMessage``; the raw line and its parsed
+tags are kept in ``raw_event``.
+"""
+
 import asyncio
 import hashlib
 import logging
@@ -48,7 +55,22 @@ def parse_irc_timestamp(value: str | None) -> datetime:
     return datetime.fromtimestamp(int(value) / 1000, tz=UTC)
 
 
+def emote_entry(emote_id: str, text: str, start: int, end: int) -> dict[str, Any]:
+    """One ``ChatMessage.emotes`` item for sources that report emotes by position.
+
+    ``start``/``end`` are an inclusive character range in the message text. Shared
+    with the VOD chat replay so IRC and VOD rows carry the same shape.
+    """
+    return {
+        "type": "emote",
+        "text": text,
+        "emote": {"id": emote_id},
+        "position": {"start": start, "end": end},
+    }
+
+
 def parse_emotes(value: str, message_text: str) -> list[dict[str, Any]]:
+    """Parse the IRC ``emotes`` tag (``<id>:<start>-<end>,<start>-<end>/<id>:...``)."""
     if not value:
         return []
     emotes: list[dict[str, Any]] = []
@@ -60,14 +82,7 @@ def parse_emotes(value: str, message_text: str) -> list[dict[str, Any]]:
                 continue
             start = int(start_raw)
             end = int(end_raw)
-            emotes.append(
-                {
-                    "type": "emote",
-                    "text": message_text[start : end + 1],
-                    "emote": {"id": emote_id},
-                    "position": {"start": start, "end": end},
-                }
-            )
+            emotes.append(emote_entry(emote_id, message_text[start : end + 1], start, end))
     return emotes
 
 
@@ -197,7 +212,7 @@ class TwitchIrcClient:
         event_ts = parse_irc_timestamp(tags.get("tmi-sent-ts"))
         channel_id = tags.get("room-id") or channel_login
         session_id, session_date = self._session_resolver.session_for(channel_id, event_ts)
-        emotes = parse_emotes(tags.get("emotes", ""), message_text)
+        chatter_login = _login_from_prefix(match.group("prefix"))
 
         return ChatMessage(
             message_id=tags.get("id")
@@ -212,12 +227,12 @@ class TwitchIrcClient:
             session_id=session_id,
             session_date=session_date,
             chatter_user_id=tags.get("user-id", ""),
-            chatter_login=_login_from_prefix(match.group("prefix")),
-            chatter_display_name=tags.get("display-name") or _login_from_prefix(match.group("prefix")),
+            chatter_login=chatter_login,
+            chatter_display_name=tags.get("display-name") or chatter_login,
             message_text=message_text,
             message_fragments=[{"type": "text", "text": message_text}],
             badges=parse_badges(tags.get("badges", "")),
-            emotes=emotes,
+            emotes=parse_emotes(tags.get("emotes", ""), message_text),
             mentions=[],
             reply=parse_reply(tags),
             raw_event={"source": "twitch_irc", "line": line, "tags": tags},

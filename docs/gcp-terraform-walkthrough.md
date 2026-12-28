@@ -360,7 +360,7 @@ This creates a 2 GB swap file.
 
 Swap is disk-backed memory. It can prevent crashes when RAM is tight, but it is much slower than real RAM.
 
-This helps on `e2-small`, but `e2-medium` is still the more reliable minimum for the current Kafka, Zookeeper, ClickHouse, backend, worker, frontend, and Caddy stack.
+This helps on `e2-small`, but `e2-medium` is still the more reliable minimum for the current Kafka, ClickHouse, backend, worker, frontend, and Caddy stack.
 
 ## 16. Startup Script: Clone the Repository
 
@@ -414,7 +414,6 @@ This override reduces resource usage and disables nonessential local services.
 
 It reduces memory for:
 
-- Zookeeper
 - Kafka
 - ClickHouse
 - Backend
@@ -572,7 +571,7 @@ Browser
 
 Caddy is the public entry point.
 
-Kafka, Zookeeper, ClickHouse, backend, and worker communicate privately inside Docker networking.
+Kafka, ClickHouse, backend, and worker communicate privately inside Docker networking.
 
 ## 25. Mental Model
 
@@ -595,7 +594,6 @@ frontend
 backend
 worker
 Kafka
-Zookeeper
 ClickHouse
 Caddy
 ```

@@ -2,6 +2,7 @@ import React from 'react';
 import { RotateCcw } from 'lucide-react';
 
 import type { SettingApply, SettingField, SettingValue } from '../../types';
+import { formatSettingValue, validateSetting } from './settingValues';
 
 const APPLY_LABELS: Record<SettingApply, { text: string; title: string }> = {
   live: { text: 'Instant', title: 'Applies to the next request or job' },
@@ -9,38 +10,6 @@ const APPLY_LABELS: Record<SettingApply, { text: string; title: string }> = {
   restart: { text: 'API restart', title: 'Read at API startup; restart the backend to apply' },
   worker: { text: 'Worker restart', title: 'Read by a standalone worker; restart it to apply' }
 };
-
-export function formatSettingValue(value: SettingValue): string {
-  if (value === null || value === '') {
-    return 'empty';
-  }
-  if (typeof value === 'boolean') {
-    return value ? 'on' : 'off';
-  }
-  return String(value);
-}
-
-// Returns a message when a drafted value can't be saved; the backend validates again.
-export function validateSetting(field: SettingField, value: SettingValue): string {
-  if (value === null || (field.kind !== 'int' && field.kind !== 'float')) {
-    return '';
-  }
-  const text = String(value).trim();
-  const number = Number(text);
-  if (text === '' || !Number.isFinite(number)) {
-    return 'Enter a number';
-  }
-  if (field.kind === 'int' && !Number.isInteger(number)) {
-    return 'Enter a whole number';
-  }
-  if (field.minimum !== null && number < field.minimum) {
-    return `Minimum ${field.minimum}`;
-  }
-  if (field.maximum !== null && number > field.maximum) {
-    return `Maximum ${field.maximum}`;
-  }
-  return '';
-}
 
 type SettingRowProps = {
   field: SettingField;

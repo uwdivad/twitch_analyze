@@ -24,8 +24,9 @@ import os
 import tempfile
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -106,9 +107,57 @@ def merge_readings(stored: list[OcrReading], recent: list[OcrReading], limit: in
     return sorted(by_id.values(), key=lambda reading: reading.captured_at, reverse=True)[:limit]
 
 
+async def cancel_and_wait(tasks: Iterable[asyncio.Task]) -> None:
+    """Cancel every task, then wait for each to end; whatever they raise is dropped."""
+    tasks = list(tasks)
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+
+
 def _is_offline_error(message: str) -> bool:
     lowered = message.lower()
     return "no playable streams" in lowered or "offline" in lowered
+
+
+def _backoff(interval: float, failures: int) -> float:
+    """Seconds to wait after ``failures`` failed samples in a row: doubling, capped."""
+    return min(interval * (2 ** min(failures, 6)), MAX_BACKOFF_SECONDS)
+
+
+@dataclass
+class _Debounce:
+    """Decides which samples of one watch become readings.
+
+    Text is emitted once it has been read ``stable_samples`` times in a row and differs
+    from the text emitted last. After ``stable_samples`` blank samples in a row, the
+    same text coming back counts as a new reading.
+    """
+
+    candidate: str = ""
+    candidate_count: int = 0
+    empty_count: int = 0
+    last_emitted: str = ""
+
+    def feed(self, key: str, stable_samples: int) -> bool:
+        """Take one sample's normalized text ("" when blank or unconfident); True means emit it."""
+        if not key:
+            self.candidate, self.candidate_count = "", 0
+            self.empty_count += 1
+            if self.empty_count >= stable_samples:
+                self.last_emitted = ""
+            return False
+        self.empty_count = 0
+        if key == self.candidate:
+            self.candidate_count += 1
+        else:
+            self.candidate, self.candidate_count = key, 1
+        if self.candidate_count >= stable_samples and key != self.last_emitted:
+            self.last_emitted = key
+            return True
+        return False
 
 
 class OcrWatchManager:
@@ -165,11 +214,7 @@ class OcrWatchManager:
     async def _stop_task(self, watch_id: str) -> None:
         tasks = [task for task in (self._tasks.pop(watch_id, None),) if task is not None]
         tasks += list(self._agent_tasks.pop(watch_id, set()))
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError, Exception):
-                await task
+        await cancel_and_wait(tasks)
 
     # -- CRUD -----------------------------------------------------------------
 
@@ -235,26 +280,25 @@ class OcrWatchManager:
 
     # -- one-off samples (region picker) --------------------------------------
 
+    async def _stream_url(self, platform: str, channel_login: str, settings: Settings) -> str:
+        return await self._resolve(
+            live_page_url(platform, channel_login),
+            settings.ocr_stream_quality,
+            settings.ocr_resolve_timeout_seconds,
+        )
+
     async def snapshot(self, platform: str, channel_login: str) -> bytes:
         """Full-frame JPEG of the live stream, for drawing the region."""
         settings = self._settings()
         async with self._sample_slots:
-            url = await self._resolve(
-                live_page_url(platform, channel_login),
-                settings.ocr_stream_quality,
-                settings.ocr_resolve_timeout_seconds,
-            )
+            url = await self._stream_url(platform, channel_login, settings)
             return await self._grab(url, None, settings.ocr_frame_timeout_seconds)
 
     async def preview(self, platform: str, channel_login: str, region: OcrRegion) -> OcrResult:
         """OCR one sample of the region without saving anything."""
         settings = self._settings()
         async with self._sample_slots:
-            url = await self._resolve(
-                live_page_url(platform, channel_login),
-                settings.ocr_stream_quality,
-                settings.ocr_resolve_timeout_seconds,
-            )
+            url = await self._stream_url(platform, channel_login, settings)
             image = await self._grab(url, region, settings.ocr_frame_timeout_seconds)
             return await self._engine.read(image)
 
@@ -266,11 +310,9 @@ class OcrWatchManager:
             self._states[watch_id] = state.model_copy(update=changes)
 
     async def _run_watch(self, watch_id: str) -> None:
+        # Kept until a sample fails, then resolved again.
         stream_url: str | None = None
-        candidate = ""
-        candidate_count = 0
-        empty_count = 0
-        last_emitted = ""
+        debounce = _Debounce()
         failures = 0
         while True:
             state = self._states.get(watch_id)
@@ -285,11 +327,7 @@ class OcrWatchManager:
                 continue
             try:
                 if stream_url is None:
-                    stream_url = await self._resolve(
-                        live_page_url(watch.platform, watch.channel_login),
-                        settings.ocr_stream_quality,
-                        settings.ocr_resolve_timeout_seconds,
-                    )
+                    stream_url = await self._stream_url(watch.platform, watch.channel_login, settings)
                 image = await self._grab(stream_url, watch.region, settings.ocr_frame_timeout_seconds)
                 result = await self._engine.read(image)
             except asyncio.CancelledError:
@@ -304,14 +342,14 @@ class OcrWatchManager:
                 else:
                     logger.warning("OCR watch %s (%s) sample failed: %s", watch_id, watch.channel_login, message)
                     self._set_state(watch_id, status="error", detail="Sample failed; retrying", error=message)
-                    delay = min(delay * (2 ** min(failures, 6)), MAX_BACKOFF_SECONDS)
+                    delay = _backoff(delay, failures)
             except Exception as exc:
                 stream_url = None
                 failures += 1
                 logger.exception("OCR watch %s (%s) sample failed", watch_id, watch.channel_login)
                 # Full detail stays in server logs; the watch gets a sanitized error.
                 self._set_state(watch_id, status="error", detail="Sample failed; retrying", error=type(exc).__name__)
-                delay = min(delay * (2 ** min(failures, 6)), MAX_BACKOFF_SECONDS)
+                delay = _backoff(delay, failures)
             else:
                 failures = 0
                 captured_at = datetime.now(UTC)
@@ -324,23 +362,10 @@ class OcrWatchManager:
                     last_confidence=result.confidence,
                     last_sample_at=captured_at,
                 )
-                key = normalize_text(result.text)
-                if key and result.confidence >= settings.ocr_min_confidence:
-                    empty_count = 0
-                    if key == candidate:
-                        candidate_count += 1
-                    else:
-                        candidate, candidate_count = key, 1
-                    if candidate_count >= settings.ocr_stable_samples and key != last_emitted:
-                        last_emitted = key
-                        await self._emit(watch, result, key, captured_at)
-                else:
-                    candidate, candidate_count = "", 0
-                    empty_count += 1
-                    # Once the region has been blank for a stable stretch, the same text
-                    # coming back counts as a new reading.
-                    if empty_count >= settings.ocr_stable_samples:
-                        last_emitted = ""
+                confident = result.confidence >= settings.ocr_min_confidence
+                key = normalize_text(result.text) if confident else ""
+                if debounce.feed(key, settings.ocr_stable_samples):
+                    await self._emit(watch, result, key, captured_at)
             await self._sleep(delay)
 
     async def _publish(self, reading: OcrReading) -> None:
@@ -387,26 +412,31 @@ class OcrWatchManager:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
-    async def _run_agent(self, watch: OcrWatch, reading: OcrReading, key: str) -> None:
+    async def _agent_outcome(self, watch: OcrWatch, reading: OcrReading, key: str) -> AgentOutcome:
+        """Run the lookup agent, or reuse its completed outcome for the same text within the cooldown."""
         settings = self._settings()
         cache = self._agent_cache.setdefault(watch.watch_id, OrderedDict())
         cached = cache.get(key)
         now = time.monotonic()
         if cached is not None and now - cached[0] < settings.ocr_agent_cooldown_seconds:
-            outcome = cached[1]
-        else:
-            try:
-                outcome = await self._agent_factory(settings).run(reading.text, watch.hint, watch.channel_login)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.exception("OCR agent crashed for reading %s", reading.reading_id)
-                outcome = AgentOutcome(status="failed", error=type(exc).__name__)
-            if outcome.status == "completed":
-                cache[key] = (now, outcome)
-                cache.move_to_end(key)
-                while len(cache) > AGENT_CACHE_ENTRIES:
-                    cache.popitem(last=False)
+            return cached[1]
+        try:
+            outcome = await self._agent_factory(settings).run(reading.text, watch.hint, watch.channel_login)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("OCR agent crashed for reading %s", reading.reading_id)
+            outcome = AgentOutcome(status="failed", error=type(exc).__name__)
+        if outcome.status == "completed":
+            cache[key] = (now, outcome)
+            cache.move_to_end(key)
+            while len(cache) > AGENT_CACHE_ENTRIES:
+                cache.popitem(last=False)
+        return outcome
+
+    async def _run_agent(self, watch: OcrWatch, reading: OcrReading, key: str) -> None:
+        """Publish ``reading`` a second time, same ``reading_id``, now with the agent outcome."""
+        outcome = await self._agent_outcome(watch, reading, key)
         if watch.watch_id not in self._states:
             return
         finished = reading.model_copy(

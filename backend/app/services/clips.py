@@ -1,22 +1,26 @@
 """Save a clip of a live channel as an MP4.
 
-Two modes. ``vod`` (below) saves the last N minutes of the in-progress VOD. ``live``
-saves the whole buffer of the live playlist, the way a player's clip button works on
-what it has buffered: streamlink resolves the live playlist, every segment listed in
-it at that moment (about 30 s on Twitch) is downloaded, nothing is requested from the
-platform beyond what any viewer's player fetches, and it works for channels that
-record no VOD.
+Two modes, which differ only in how they pick the HLS segments to save:
 
-Pipeline for one ``vod`` ``ClipJob``:
+``vod`` (``ClipService._run_vod``) saves the last N minutes of the in-progress VOD:
 
 1. resolve: ask the platform source (``LiveVodSource``) which archive VOD is being
    recorded for the live channel.
 2. stream url: let streamlink resolve the VOD's HLS playlist URL (it owns the
    undocumented playback-token dance, same tool the audio capture uses).
-3. tail: fetch the media playlist, keep the shortest suffix of segments covering the
-   requested duration, and write it as a local VOD playlist.
-4. download: ffmpeg copies those segments into an MP4 (no re-encode) while reporting
-   progress; the finished file and a JSON sidecar land in ``clip_output_dir``.
+3. tail: fetch the media playlist and keep the shortest suffix of segments covering
+   the requested duration.
+
+``live`` (``ClipService._run_live``) saves the whole buffer of the live playlist, the
+way a player's clip button works on what it has buffered: streamlink resolves the live
+playlist and every segment listed in it at that moment (about 30 s on Twitch) is kept.
+Nothing is requested from the platform beyond what any viewer's player fetches, and it
+works for channels that record no VOD.
+
+Both then share the download (``ClipService._download``): the chosen segments are
+written as a local VOD playlist and ffmpeg copies them into an MP4 (no re-encode)
+while reporting progress; the finished file and a JSON sidecar land in
+``clip_output_dir``.
 
 Completed jobs are reloaded from their sidecars at startup, so the clip list
 survives restarts as long as the files do. Nothing here touches Kafka or ClickHouse:
@@ -48,20 +52,20 @@ from app.ingestion.hls import (
     render_playlist,
     tail_segments,
 )
-from app.ingestion.media_tools import (
-    MAX_ERROR_CHARS,
-    STDERR_TAIL_LINES,
-    ToolFailure,
-    resolve_stream_url,
-)
 from app.ingestion.frame_grab import live_page_url, resolve_live_url
-from app.ingestion.media_tools import kill as _kill
-from app.ingestion.media_tools import last_line as _last_line
 from app.ingestion.live_vod import (
     ChannelNotFoundError,
     ChannelNotLiveError,
     LiveVodSource,
     NoLiveVodError,
+)
+from app.ingestion.media_tools import (
+    MAX_ERROR_CHARS,
+    STDERR_TAIL_LINES,
+    ToolFailure,
+    kill,
+    last_line,
+    resolve_stream_url,
 )
 from app.models.clips import ClipJob, LiveVod
 
@@ -159,15 +163,19 @@ def _hms(seconds: float) -> str:
     return f"{total // 3600}h{(total % 3600) // 60:02d}m{total % 60:02d}s"
 
 
+def _file_name_login(channel_login: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "", channel_login.lower()) or "clip"
+
+
 def clip_file_name(vod: LiveVod, start_seconds: float, end_seconds: float) -> str:
     """Download name such as ``xqc_20260508_1h02m30s-1h07m30s.mp4``."""
-    login = re.sub(r"[^a-z0-9_]+", "", vod.channel_login.lower()) or "clip"
+    login = _file_name_login(vod.channel_login)
     return f"{login}_{vod.created_at:%Y%m%d}_{_hms(start_seconds)}-{_hms(end_seconds)}.mp4"
 
 
 def live_clip_file_name(channel_login: str, ended_at: datetime, duration_seconds: float) -> str:
     """Download name such as ``xqc_20260508_191500_live28s.mp4`` (time the clip ends, UTC)."""
-    login = re.sub(r"[^a-z0-9_]+", "", channel_login.lower()) or "clip"
+    login = _file_name_login(channel_login)
     return f"{login}_{ended_at:%Y%m%d_%H%M%S}_live{round(duration_seconds)}s.mp4"
 
 
@@ -241,10 +249,10 @@ async def run_ffmpeg(playlist_path: Path, output_path: Path, timeout_seconds: fl
     try:
         await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout_seconds)
     except TimeoutError as exc:
-        _kill(process)
+        kill(process)
         raise ClipFailure("Timed out downloading the clip") from exc
     except asyncio.CancelledError:
-        _kill(process)
+        kill(process)
         raise
     finally:
         # The pipes hit EOF once the process is gone, so the readers finish promptly.
@@ -254,7 +262,7 @@ async def run_ffmpeg(playlist_path: Path, output_path: Path, timeout_seconds: fl
             )
 
     if process.returncode != 0:
-        detail = _last_line(errors) or f"ffmpeg exited with {process.returncode}"
+        detail = last_line(errors) or f"ffmpeg exited with {process.returncode}"
         raise ClipFailure(f"ffmpeg failed: {detail}")
 
 
@@ -368,25 +376,32 @@ class ClipService:
         try:
             await self._run(job_id)
         except asyncio.CancelledError:
-            self._update(job_id, status="failed", error="Cancelled", detail="Job cancelled")
-            self._remove_files(job_id, keep_video=False)
+            self._fail(job_id, error="Cancelled", detail="Job cancelled")
             raise
         except ClipFailure as exc:
             logger.warning("Clip job %s failed: %s", job_id, exc)
-            self._update(job_id, status="failed", error=str(exc), detail="Clip failed")
-            self._remove_files(job_id, keep_video=False)
+            self._fail(job_id, error=str(exc))
         except Exception as exc:
             logger.exception("Clip job %s failed", job_id)
             # Full detail stays in server logs; the job gets a sanitized error
             # (same precedent as the transcription and VOD jobs).
-            self._update(job_id, status="failed", error=type(exc).__name__, detail="Clip failed")
-            self._remove_files(job_id, keep_video=False)
+            self._fail(job_id, error=type(exc).__name__)
+
+    def _fail(self, job_id: str, *, error: str, detail: str = "Clip failed") -> None:
+        self._update(job_id, status="failed", error=error, detail=detail)
+        self._remove_files(job_id, keep_video=False)
 
     async def _run(self, job_id: str) -> None:
-        job = self._jobs[job_id]
-        if job.mode == "live":
+        if self._jobs[job_id].mode == "live":
             await self._run_live(job_id)
-            return
+        else:
+            await self._run_vod(job_id)
+
+    # -- segment selection, one method per mode ---------------------------------
+
+    async def _run_vod(self, job_id: str) -> None:
+        """Save the last ``requested_seconds`` of the VOD being recorded."""
+        job = self._jobs[job_id]
         source = self._sources.get(job.platform)
         if source is None:
             raise ClipFailure(f"Unsupported platform: {job.platform}")
@@ -447,18 +462,24 @@ class ClipService:
         self._update(job_id, clip_ended_at=ended_at)
         await self._download(job_id, segments, live_clip_file_name(job.channel_login, ended_at, duration))
 
-    async def _download(self, job_id: str, tail: list[Segment], file_name: str) -> None:
-        """Copy ``tail`` into the job's MP4 and record the finished clip."""
-        clip_duration = sum(segment.duration for segment in tail)
+    # -- shared steps -----------------------------------------------------------
+
+    async def _download(self, job_id: str, segments: list[Segment], file_name: str) -> None:
+        """Copy ``segments`` into the job's MP4 and record the finished clip.
+
+        ffmpeg writes to ``<job_id>.part``; the file is renamed to ``.mp4`` only when
+        complete, so a ``.mp4`` on disk is always a whole clip.
+        """
+        clip_duration = sum(segment.duration for segment in segments)
         self._output_dir.mkdir(parents=True, exist_ok=True)
         playlist_path = self._playlist_path(job_id)
-        playlist_path.write_text(render_playlist(tail), encoding="utf-8")
+        playlist_path.write_text(render_playlist(segments), encoding="utf-8")
         self._update(
             job_id,
             status="downloading",
             clip_duration_seconds=round(clip_duration, 3),
             downloaded_seconds=0.0,
-            detail=f"Downloading {len(tail)} segments ({_hms(clip_duration)})",
+            detail=f"Downloading {len(segments)} segments ({_hms(clip_duration)})",
         )
 
         part_path = self._part_path(job_id)
@@ -486,6 +507,7 @@ class ClipService:
         self._sidecar_path(job_id).write_text(completed.model_dump_json(indent=2), encoding="utf-8")
 
     async def _load_segments(self, playlist_url: str) -> list[Segment]:
+        """Segments of the media playlist at ``playlist_url`` (best variant of a master)."""
         text = await self._fetch(playlist_url)
         if is_master_playlist(text):
             variant = best_variant_url(text, playlist_url)
