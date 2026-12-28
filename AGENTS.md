@@ -40,7 +40,7 @@ Frontend uses TypeScript React. Components should be PascalCase, hooks should st
 
 ## Testing Guidelines
 
-Backend tests use `pytest`; name files `test_*.py` and keep tests near the behavior they cover. Add regression tests for parser, storage, worker, and route changes. Frontend currently relies on TypeScript build verification; run `npm run build` for frontend changes.
+Backend tests use `pytest`; name files `test_*.py` and keep tests near the behavior they cover. Add regression tests for parser, storage, worker, and route changes. Frontend currently relies on TypeScript build verification; run `npm run build` for frontend changes. GitHub Actions (`.github/workflows/ci.yml`) runs the backend tests, the frontend build and `docker compose config` on every pull request and push to `main`.
 
 ## Commit & Pull Request Guidelines
 
