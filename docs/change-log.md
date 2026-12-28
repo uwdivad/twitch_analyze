@@ -876,3 +876,58 @@ cd frontend && npm run build           # tsc + vite clean, no chunk-size warning
 - An independent read-through of the backend diff against `HEAD` found no behavior change beyond the log wording above.
 - Backend on port 8001 (ingestion off, isolated data directories) with Vite on 5174: Live, VODs (a stored analysis opened), Clips, Streams, OCR (both modes) and Settings rendered with real data; no failed API calls and no app console errors.
 - Not exercised live: a new VOD import, a clip, an OCR watch or capture, and transcription. Those paths are covered by the unit tests and the diff review only.
+
+## 2026-12-28 - Fix The Open Issues From The Readability Refactor
+
+### Reason
+
+The 2026-12-27 entry listed problems that were noticed and left alone, and `docs/handoff.md` listed a few more. This change fixes all eleven.
+
+### Change
+
+Backend:
+
+- **Timed transcription on Windows.** `AudioCaptureWorker` started streamlink and ffmpeg as asyncio subprocesses, which uvicorn's Windows event loop does not support. `CapturePipeline` in `app/workers/audio_capture.py` now starts both with blocking `subprocess` in a thread, with streamlink's stdout connected straight to ffmpeg's stdin (no Python copy loop). Stderr is read on threads.
+- **Leaked streamlink.** If ffmpeg cannot be started, the streamlink process already running is stopped.
+- **Stopping a capture.** streamlink is stopped first and ffmpeg gets 5 seconds to finish the chunk it is writing before it is terminated. Only a process that exited on its own with a non-zero code is logged as a warning; a process the worker stopped itself no longer is. `TZ` for ffmpeg is now `UTC0`, the form the Windows C runtime also accepts.
+- **IRC tags.** A malformed `tmi-sent-ts` falls back to the current time, and a malformed `emotes` range is skipped while the message's other emotes are kept. Any other line that fails to parse is logged and skipped instead of dropping the connection.
+- **VOD comment cap.** `VodAnalysisService` checks `VOD_MAX_COMMENTS` before each publish, so an oversized VOD puts exactly the limit on the topic and not up to one page more. A VOD with exactly the limit still completes.
+- **One atomic JSON writer.** `app/core/files.py` `write_json_atomic` replaces the copies in `runtime_settings.py` and `ocr_watch.py`.
+- **Schema copies.** `tests/test_schema_sync.py` fails when the DDL in `clickhouse_schema.py`, `sql/init-clickhouse.sql` and the embedded copy in `k8s/local/clickhouse-init-configmap.yaml` differ, or when a column tuple does not match its table. Writing it found two differences, both fixed: the runtime transcript DDL had no TTL (the init script has 180 days), and the k8s copy had no transcript or OCR table.
+
+Frontend:
+
+- **Retry after polling stops.** `usePollWhile` returns `{ stalledMessage, retry }`. The Clips view and both OCR modes show the message with a Retry button (`PollStalledNotice`), which polls once straight away and resumes the loop.
+- **`formatTime` and `formatMinuteTime`** return `--:--` for an unreadable date instead of throwing. The summary panel's two date formats had the same problem and now return an empty string.
+- **Dead code.** `useLiveMessages` lost its `activeChannel` argument (always `''`). `components/ui/Card.tsx` and the `.mono` and `.dim` classes are deleted. `components/ui/Button.tsx` is now used by the Retry button.
+
+Deployment:
+
+- **GCP low-cost override.** `transcript-worker` and `ocr-worker` are capped at 192 MB and `audio-capture` at 256 MB.
+- **Local Kubernetes.** New manifests `transcript-worker.yaml`, `ocr-worker.yaml` and `audio-capture.yaml`. Prometheus scrapes the two new workers. `audio-capture` starts with 0 replicas because the process exits unless audio capture is enabled; the manifest lists how to turn it on. `OPENAI_API_KEY` is in the example secret.
+
+### Result
+
+Behavior differences:
+
+- Timed transcription from the API can start on Windows.
+- A transcript table created at startup on an existing volume now gets the 180-day TTL. A table that already exists is not altered.
+- An oversized VOD leaves `VOD_MAX_COMMENTS` messages on the Kafka topic instead of up to one page more.
+- The "Lost contact with the backend" message in Clips and OCR is now a separate box with a Retry button, and it clears when polling restarts.
+
+Still open: the k8s backend pod has no persistent volumes for clips, OCR data or saved settings (`k8s/local/README.md`).
+
+### Verification
+
+```bash
+cd backend && PYTHONPATH=. pytest      # 514 passed (was 490)
+cd frontend && npm run build           # tsc + vite clean
+docker compose config --quiet          # exit 0
+```
+
+- The audio pipeline tests start real child processes in place of streamlink and ffmpeg: data reaches the chunk file, streamlink is stopped when ffmpeg cannot start, and both are stopped when the block is left.
+- Timed capture run on Windows on a `SelectorEventLoop` (the loop uvicorn uses) with real ffmpeg and a generated live stream in place of streamlink: chunks were written, named in UTC and passed to transcription, and no ffmpeg process was left.
+- Base, production and GCP low-cost Compose files merged with `docker compose config`: all nine services that run there have a memory limit.
+- `kubectl apply --dry-run=client -f k8s/local/` accepts every manifest.
+- Not exercised: a real Twitch stream through streamlink, a real OpenAI transcription, the Retry button in a browser against a stopped backend, and the new manifests on a running cluster.
+

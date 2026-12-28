@@ -1,0 +1,49 @@
+# Always-on audio capture: streamlink + ffmpeg cut the live audio into chunks, OpenAI
+# transcribes them, and the segments go to the transcript topic.
+#
+# Starts with 0 replicas. The process exits at once unless ENABLE_AUDIO_CAPTURE is "true"
+# and OPENAI_API_KEY is set, and a Deployment would restart it in a loop. To use it:
+#
+#   1. set ENABLE_AUDIO_CAPTURE: "true" (and optionally AUDIO_CAPTURE_CHANNELS) in configmap.yaml
+#   2. set OPENAI_API_KEY in the secret
+#   3. kubectl -n twitch-analyze scale deployment/audio-capture --replicas=1
+#
+# It serves no metrics port, so there is no Service and no probe.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audio-capture
+  namespace: twitch-analyze
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: audio-capture
+  template:
+    metadata:
+      labels:
+        app: audio-capture
+    spec:
+      containers:
+        - name: audio-capture
+          image: twitch-analyze-backend:local
+          imagePullPolicy: Never
+          command:
+            - python
+            - -m
+            - app.workers.audio_capture
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          volumeMounts:
+            - name: audio-chunks
+              mountPath: /tmp/twitch-audio
+      # Chunks are deleted after AUDIO_RETENTION_MINUTES, so they do not need to outlive the pod.
+      # The fsGroup makes the volume writable for the image's non-root user (uid 1000).
+      securityContext:
+        fsGroup: 1000
+      volumes:
+        - name: audio-chunks
+          emptyDir: {}

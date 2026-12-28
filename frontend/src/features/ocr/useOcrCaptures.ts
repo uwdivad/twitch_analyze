@@ -14,7 +14,7 @@ import {
 import type { OcrCapture, OcrCaptureAnalysis, OcrCaptureLogEntry } from '../../types';
 import { errorMessage } from '../shared/errors';
 import { useIdSet } from '../shared/useIdSet';
-import { usePollWhile } from '../shared/usePollWhile';
+import { usePollWhile, type PollStatus } from '../shared/usePollWhile';
 import { writeStoredChannel } from './ocrStorage';
 
 const POLL_INTERVAL_MS = 2000;
@@ -38,6 +38,8 @@ export type UseOcrCaptures = {
   isStarting: boolean;
   busyIds: ReadonlySet<string>;
   error: string;
+  // The polling loop: whether it gave up, and how to restart it.
+  poll: PollStatus;
   select: (captureId: string | null) => void;
   create: (capture: NewCapture) => Promise<boolean>;
   stop: (captureId: string) => Promise<void>;
@@ -210,10 +212,9 @@ export function useOcrCaptures(): UseOcrCaptures {
     .sort()
     .join(',');
 
-  usePollWhile(busyKey, {
+  const poll = usePollWhile(busyKey, {
     intervalMs: POLL_INTERVAL_MS,
     poll: refresh,
-    onGiveUp: setError,
     // One last read so the final state (finished, search done) is shown.
     onStop: () => {
       refresh().catch(() => undefined);
@@ -229,6 +230,7 @@ export function useOcrCaptures(): UseOcrCaptures {
     isStarting,
     busyIds,
     error,
+    poll,
     select,
     create,
     stop,

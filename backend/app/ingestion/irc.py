@@ -50,9 +50,17 @@ def parse_badges(value: str) -> list[dict[str, str]]:
 
 
 def parse_irc_timestamp(value: str | None) -> datetime:
+    """``tmi-sent-ts`` (epoch milliseconds) as a UTC datetime.
+
+    A missing, non-numeric or out-of-range value falls back to the current time, so
+    one bad tag costs the message its exact timestamp, not the message itself.
+    """
     if not value:
         return datetime.now(UTC)
-    return datetime.fromtimestamp(int(value) / 1000, tz=UTC)
+    try:
+        return datetime.fromtimestamp(int(value) / 1000, tz=UTC)
+    except (ValueError, OverflowError, OSError):
+        return datetime.now(UTC)
 
 
 def emote_entry(emote_id: str, text: str, start: int, end: int) -> dict[str, Any]:
@@ -70,7 +78,11 @@ def emote_entry(emote_id: str, text: str, start: int, end: int) -> dict[str, Any
 
 
 def parse_emotes(value: str, message_text: str) -> list[dict[str, Any]]:
-    """Parse the IRC ``emotes`` tag (``<id>:<start>-<end>,<start>-<end>/<id>:...``)."""
+    """Parse the IRC ``emotes`` tag (``<id>:<start>-<end>,<start>-<end>/<id>:...``).
+
+    A range that is not two non-negative integers in order is skipped; the other
+    emotes of the message are kept.
+    """
     if not value:
         return []
     emotes: list[dict[str, Any]] = []
@@ -78,10 +90,13 @@ def parse_emotes(value: str, message_text: str) -> list[dict[str, Any]]:
         emote_id, _, ranges = item.partition(":")
         for range_value in ranges.split(","):
             start_raw, _, end_raw = range_value.partition("-")
-            if not start_raw or not end_raw:
+            # isdecimal also rules out signs: "-1" would index from the end of the text.
+            if not (start_raw.isdecimal() and end_raw.isdecimal()):
                 continue
             start = int(start_raw)
             end = int(end_raw)
+            if end < start:
+                continue
             emotes.append(emote_entry(emote_id, message_text[start : end + 1], start, end))
     return emotes
 
@@ -192,7 +207,12 @@ class TwitchIrcClient:
             if line.startswith("PING "):
                 await ws.send_str(line.replace("PING", "PONG", 1))
                 continue
-            message = self._normalize_privmsg(line)
+            try:
+                message = self._normalize_privmsg(line)
+            except Exception:
+                # One line Twitch sent in an unexpected shape must not drop the connection.
+                logger.warning("Skipping IRC line that could not be parsed: %.300s", line, exc_info=True)
+                continue
             if message:
                 await self._on_message(message)
 

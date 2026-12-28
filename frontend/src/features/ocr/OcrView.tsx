@@ -1,6 +1,7 @@
 import React from 'react';
 
 import { Segmented } from '../../components/ui/Segmented';
+import { PollStalledNotice } from '../shared/PollStalledNotice';
 import { OcrCaptureForm } from './OcrCaptureForm';
 import { OcrCapturePanel } from './OcrCapturePanel';
 import { OcrReadingList } from './OcrReadingList';
@@ -83,6 +84,7 @@ export const OcrView = React.memo(function OcrView({ canWatch }: OcrViewProps) {
               {ocr.error}
             </div>
           ) : null}
+          <PollStalledNotice poll={ocr.poll} className="ocr-error" />
 
           <OcrWatchList
             watches={ocr.watches}

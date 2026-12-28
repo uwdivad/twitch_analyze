@@ -23,27 +23,30 @@ type SummaryPanelProps = {
   onGenerate: (windowMinutes: number) => void;
 };
 
+const DAY_TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit'
+});
+
+const TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit'
+});
+
+// Empty for an unreadable timestamp: Intl's format() throws on an invalid date.
+function formatDate(format: Intl.DateTimeFormat, value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : format.format(date);
+}
+
 function formatSummaryWindow(summary: ChatSummary): string {
-  const start = new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit'
-  }).format(new Date(summary.window_start));
-  const end = new Intl.DateTimeFormat(undefined, {
-    hour: '2-digit',
-    minute: '2-digit'
-  }).format(new Date(summary.window_end));
-  return `${start} - ${end}`;
+  return `${formatDate(DAY_TIME_FORMAT, summary.window_start)} - ${formatDate(TIME_FORMAT, summary.window_end)}`;
 }
 
 function formatSpikeTime(value: string): string {
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit'
-  }).format(new Date(value));
+  return formatDate(DAY_TIME_FORMAT, value);
 }
 
 // Memoized: App re-renders on every live-message flush, and re-rendering here would

@@ -518,6 +518,22 @@ async def test_run_fails_over_comment_cap() -> None:
     assert "more than 5" in job.error
     assert gql.pages_requested == 2
     assert kafka.flushes == 1
+    # The sixth comment is what trips the cap, and it is not published.
+    assert len(kafka.published) == 5
+    assert job.fetched_comments == 5
+
+
+@pytest.mark.anyio
+async def test_run_accepts_a_vod_exactly_at_the_comment_cap() -> None:
+    gql = FakeGql(pages_of(2, per_page=3))
+    kafka = FakeKafka()
+    clickhouse = FakeClickHouse(kafka)
+    jobs = RecordingJobs()
+
+    await build_service(gql, kafka, clickhouse, jobs, vod_max_comments=6).run("123456")
+
+    assert jobs["123456"].status == "completed"
+    assert len(kafka.published) == 6
 
 
 @pytest.mark.anyio

@@ -5,7 +5,7 @@ import type { ClipJob, ClipJobStatus, ClipMode, ClipPlatform } from '../../types
 import { errorMessage } from '../shared/errors';
 import { readStorage, writeStorage } from '../shared/storage';
 import { useIdSet } from '../shared/useIdSet';
-import { usePollWhile } from '../shared/usePollWhile';
+import { usePollWhile, type PollStatus } from '../shared/usePollWhile';
 
 const POLL_INTERVAL_MS = 2000;
 const LIST_LIMIT = 50;
@@ -27,6 +27,8 @@ export type UseClipJobs = {
   isStarting: boolean;
   deletingIds: ReadonlySet<string>;
   error: string;
+  // The job polling loop: whether it gave up, and how to restart it.
+  poll: PollStatus;
   create: (channel: string, durationMinutes: number, platform?: ClipPlatform, mode?: ClipMode) => Promise<void>;
   remove: (jobId: string) => Promise<void>;
 };
@@ -88,16 +90,15 @@ export function useClipJobs(): UseClipJobs {
     .sort()
     .join(',');
 
-  usePollWhile(activeKey, {
+  const poll = usePollWhile(activeKey, {
     intervalMs: POLL_INTERVAL_MS,
     poll: async (isStale) => {
       const next = await loadClips(LIST_LIMIT);
       if (!isStale()) {
         setJobs(next);
       }
-    },
-    onGiveUp: setError
+    }
   });
 
-  return { jobs, isStarting, deletingIds, error, create, remove };
+  return { jobs, isStarting, deletingIds, error, poll, create, remove };
 }

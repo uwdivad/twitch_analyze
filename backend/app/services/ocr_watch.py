@@ -20,8 +20,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
-import tempfile
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable
@@ -35,6 +33,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from app.core.config import Settings
+from app.core.files import write_json_atomic
 from app.ingestion.frame_grab import grab_frame, live_page_url, resolve_live_url
 from app.ingestion.media_tools import MAX_ERROR_CHARS, ToolFailure
 from app.models.ocr import OcrReading, OcrRegion, OcrWatch, OcrWatchState
@@ -82,19 +81,6 @@ def load_watches(data_dir: Path) -> list[OcrWatch]:
         except ValueError:
             logger.warning("Skipping invalid OCR watch entry in %s", path, exc_info=True)
     return watches
-
-
-def _write_json_atomic(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
 
 
 def merge_readings(stored: list[OcrReading], recent: list[OcrReading], limit: int) -> list[OcrReading]:
@@ -226,7 +212,7 @@ class OcrWatchManager:
 
     def _persist(self) -> None:
         data = [state.watch.model_dump(mode="json") for state in self._states.values()]
-        _write_json_atomic(self._data_dir / WATCHES_FILE, data)
+        write_json_atomic(self._data_dir / WATCHES_FILE, data)
 
     def create(self, *, platform: str, channel_login: str, region: OcrRegion, interval_seconds: int, hint: str) -> OcrWatchState:
         if len(self._states) >= self._settings().ocr_max_watches:

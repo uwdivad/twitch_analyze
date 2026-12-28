@@ -82,17 +82,12 @@ a:hover {
 
 code,
 kbd,
-time,
-.mono {
+time {
   font-family: var(--font-mono);
 }
 
 .muted {
   color: var(--fg-muted);
-}
-
-.dim {
-  color: var(--fg-dim);
 }
 
 .num {

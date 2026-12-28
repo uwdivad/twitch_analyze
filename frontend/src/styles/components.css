@@ -569,3 +569,15 @@ textarea.field {
   color: var(--danger);
   font-size: 13px;
 }
+
+/* A view's error box when it also holds the "Retry" button (PollStalledNotice). */
+.poll-stalled {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.poll-stalled .btn {
+  flex: none;
+}

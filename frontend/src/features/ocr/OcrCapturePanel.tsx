@@ -1,5 +1,6 @@
 import React from 'react';
 
+import { PollStalledNotice } from '../shared/PollStalledNotice';
 import { CaptureDetail } from './CaptureDetail';
 import { CaptureList } from './CaptureList';
 import type { UseOcrCaptures } from './useOcrCaptures';
@@ -21,6 +22,7 @@ export function OcrCapturePanel({ captures, canWatch }: OcrCapturePanelProps) {
           {captures.error}
         </div>
       ) : null}
+      <PollStalledNotice poll={captures.poll} className="ocr-error" />
 
       <CaptureList
         captures={captures.captures}

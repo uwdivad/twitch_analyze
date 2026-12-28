@@ -10,22 +10,36 @@ type PollOptions = {
   // One poll. `isStale()` turns true once this loop has been stopped, for polls that
   // must not apply a late answer.
   poll: (isStale: () => boolean) => Promise<void>;
-  // Called once with a message when the loop gives up after repeated failures.
-  onGiveUp: (message: string) => void;
   // Called when the loop is stopped (the key changed or the component unmounted).
   onStop?: () => void;
+};
+
+export type PollStatus = {
+  // Why the loop gave up after repeated failures; '' while it is running or idle.
+  stalledMessage: string;
+  // Starts the loop again after it gave up, with one poll straight away.
+  retry: () => void;
 };
 
 // Polls while `activeKey` is non-empty: the first poll runs one interval after the key
 // is set, and each next one is scheduled only after the previous request settles, so
 // requests never overlap. The loop restarts only when the key changes, so callers key
 // it on the ids of whatever is still active and progress updates leave it running.
-export function usePollWhile(activeKey: string, options: PollOptions): void {
+//
+// After MAX_POLL_FAILURES failures in a row the loop stops and `stalledMessage` says
+// why; `retry` starts it again. Show both with `PollStalledNotice`.
+export function usePollWhile(activeKey: string, options: PollOptions): PollStatus {
   // The loop always calls the latest callbacks without restarting for them.
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
+  const [stalledMessage, setStalledMessage] = React.useState('');
+  // Bumped by `retry` to run the effect again for the same key.
+  const [attempt, setAttempt] = React.useState(0);
+  const pollNowRef = React.useRef(false);
+
   React.useEffect(() => {
+    setStalledMessage('');
     if (!activeKey) {
       return;
     }
@@ -49,14 +63,16 @@ export function usePollWhile(activeKey: string, options: PollOptions): void {
         }
         failures += 1;
         if (failures >= MAX_POLL_FAILURES) {
-          optionsRef.current.onGiveUp(`Lost contact with the backend: ${errorMessage(err, 'request failed')}`);
+          setStalledMessage(`Lost contact with the backend: ${errorMessage(err, 'request failed')}`);
           return;
         }
       }
       timer = window.setTimeout(tick, optionsRef.current.intervalMs);
     };
 
-    timer = window.setTimeout(tick, optionsRef.current.intervalMs);
+    const firstDelayMs = pollNowRef.current ? 0 : optionsRef.current.intervalMs;
+    pollNowRef.current = false;
+    timer = window.setTimeout(tick, firstDelayMs);
 
     return () => {
       disposed = true;
@@ -65,5 +81,12 @@ export function usePollWhile(activeKey: string, options: PollOptions): void {
       }
       optionsRef.current.onStop?.();
     };
-  }, [activeKey]);
+  }, [activeKey, attempt]);
+
+  const retry = React.useCallback(() => {
+    pollNowRef.current = true;
+    setAttempt((current) => current + 1);
+  }, []);
+
+  return React.useMemo(() => ({ stalledMessage, retry }), [stalledMessage, retry]);
 }

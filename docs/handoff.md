@@ -1,15 +1,14 @@
 # Handoff: readability refactor and documentation refresh
 
-Written 2026-12-27. Branch `feature/ocr-feed-capture-auto-clip`.
+Written 2026-12-27, updated 2026-12-28.
 
 ## State
 
-Everything below is in the working tree and **not committed**. No route, response, Kafka payload, table, setting or stored file format changed.
+The refactor below was merged to `main` on 2026-12-28 (PR #8). No route, response, Kafka payload, table, setting or stored file format changed.
 
-Before committing:
+The open issues this file used to list are fixed on the branch `fix/handoff-open-issues`; see "Open issues" below and the 2026-12-28 entry in `docs/change-log.md`.
 
-- Do not use `git add -A`. `.claude/` is not gitignored, and the untracked `data/`, `logs/` and `notebooks/` folders at the repo root are not part of this work.
-- New files that must be added: `backend/app/api/routes/` (the old `backend/app/api/routes.py` is deleted), `backend/app/services/ocr_capture_store.py`, `backend/app/services/vod_peaks.py`, `backend/app/storage/clickhouse_schema.py`, `frontend/src/features/live/`, `frontend/src/features/shared/`, `frontend/src/components/ViewErrorBoundary.tsx`, `frontend/src/hooks/useFeatureFlags.ts`, `frontend/src/hooks/useHashView.ts`, the new files under `frontend/src/features/{clips,ocr,settings,streams,vod}/`, and this file.
+The untracked `data/`, `logs/` and `notebooks/` folders at the repo root are not part of either change. Do not use `git add -A`.
 
 ## What changed
 
@@ -51,19 +50,28 @@ Not exercised live: a new VOD import, a clip, an OCR watch or capture, and trans
 
 On Windows the test command is `Set-Location backend; $env:PYTHONPATH='.'; ..\.venv\Scripts\python.exe -m pytest -q`.
 
-## Open issues, not changed
+## Open issues
 
-- `AudioCaptureWorker` uses asyncio subprocesses, which uvicorn's Windows event loop does not support, so timed transcription from the API is expected to fail on Windows. If its ffmpeg fails to start, the streamlink process already started is not terminated.
-- A malformed `tmi-sent-ts` or `emotes` IRC tag raises in `app/ingestion/irc.py` and drops the connection (it reconnects) instead of skipping one line.
-- A VOD over `VOD_MAX_COMMENTS` fails only after up to one page past the limit has been published to Kafka.
-- Clips and OCR polling stop after 5 consecutive failures until the view is reopened; there is no retry button.
-- The transcript, OCR and VOD DDL exists in both `sql/init-clickhouse.sql` and `clickhouse_schema.py`.
-- `_write_json_atomic` is duplicated in `runtime_settings.py` and `ocr_watch.py`.
-- `frontend/src/utils/format.ts` `formatTime` throws on an invalid date.
-- `useLiveMessages` is always called with `activeChannel` `''`.
-- `components/ui/Button.tsx` and `Card.tsx` are unused, as are some CSS classes.
-- The GCP low-cost compose override does not cap the newer worker services.
-- `k8s/local` has no manifests for the transcript worker, OCR worker or audio capture.
+The eleven issues listed here on 2026-12-27 were fixed on 2026-12-28:
+
+| Issue | Fix |
+| --- | --- |
+| `AudioCaptureWorker` used asyncio subprocesses (fails under uvicorn on Windows) and leaked streamlink when ffmpeg failed to start | `CapturePipeline` uses blocking `subprocess` in threads and stops streamlink if ffmpeg cannot start |
+| A malformed `tmi-sent-ts` or `emotes` IRC tag dropped the connection | The bad value is skipped; any other unparseable line is logged and skipped |
+| A VOD over `VOD_MAX_COMMENTS` failed only after publishing up to a page past the limit | The limit is checked before each publish |
+| Clips and OCR polling stopped after 5 failures with no way to restart | Retry button (`PollStalledNotice`) |
+| Transcript, OCR and VOD DDL in two files | `tests/test_schema_sync.py` fails on any difference, including the k8s copy |
+| `_write_json_atomic` duplicated | `app/core/files.py` `write_json_atomic` |
+| `formatTime` threw on an invalid date | Returns `--:--` |
+| `useLiveMessages` always called with `activeChannel` `''` | Argument removed |
+| Unused `Button.tsx`, `Card.tsx` and CSS classes | `Card.tsx`, `.mono` and `.dim` deleted; `Button` is used by the Retry button |
+| GCP low-cost override did not cap the newer services | Memory limits for `transcript-worker`, `ocr-worker` and `audio-capture` |
+| `k8s/local` had no manifests for the transcript worker, OCR worker or audio capture | Three new manifests |
+
+Still open:
+
+- The k8s backend pod has no persistent volumes for clips, OCR data or saved settings.
+- Not exercised live: a new VOD import, a clip, an OCR watch or capture, transcription against a real stream, and the new k8s manifests on a running cluster.
 
 ## Architecture pages
 
@@ -81,6 +89,5 @@ Private pages on claude.ai, one per feature. The overview links to the rest.
 
 ## Suggested next steps
 
-1. Review the diff and commit it on this branch.
-2. Try the four paths that were not exercised live (VOD import, clip, OCR watch or capture, transcription) against the running stack.
-3. Pick from the open issues; the IRC tag parsing and the missing retry button are the smallest.
+1. Review and merge `fix/handoff-open-issues`.
+2. Try the paths that were not exercised live against the running stack, transcription first since its subprocess handling changed.

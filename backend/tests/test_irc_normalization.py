@@ -1,7 +1,15 @@
 import hashlib
 from datetime import UTC, date, datetime
 
-from app.ingestion.irc import TwitchIrcClient, parse_badges, parse_irc_tags
+import pytest
+
+from app.ingestion.irc import (
+    TwitchIrcClient,
+    parse_badges,
+    parse_emotes,
+    parse_irc_tags,
+    parse_irc_timestamp,
+)
 
 
 def _client() -> TwitchIrcClient:
@@ -151,3 +159,80 @@ def test_non_privmsg_lines_are_ignored() -> None:
         is None
     )
     assert client._normalize_privmsg(":viewer!viewer@viewer.tmi.twitch.tv JOIN #example") is None
+
+
+@pytest.mark.parametrize("value", ["not-a-number", "12.5", "1e400", "9" * 40, "-9" + "9" * 30])
+def test_parse_irc_timestamp_falls_back_to_now_for_a_malformed_value(value: str) -> None:
+    before = datetime.now(UTC)
+
+    parsed = parse_irc_timestamp(value)
+
+    assert before <= parsed <= datetime.now(UTC)
+
+
+def test_parse_irc_timestamp_reads_epoch_milliseconds() -> None:
+    assert parse_irc_timestamp("1778167800123") == datetime(2026, 5, 7, 15, 30, 0, 123000, tzinfo=UTC)
+
+
+def test_parse_emotes_skips_malformed_ranges_and_keeps_the_rest() -> None:
+    text = "Kappa hello PogChamp"
+
+    emotes = parse_emotes("25:0-4/bad:x-y,3-/88:12-19/7:-3-2/9:5-1", text)
+
+    assert [(emote["emote"]["id"], emote["text"]) for emote in emotes] == [("25", "Kappa"), ("88", "PogChamp")]
+
+
+def test_privmsg_with_malformed_timestamp_and_emotes_is_still_normalized() -> None:
+    client = _client()
+    before = datetime.now(UTC)
+
+    message = client._normalize_privmsg(
+        "@id=abc;room-id=1;tmi-sent-ts=garbage;emotes=25:a-b "
+        ":viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #example :Kappa hello"
+    )
+
+    assert message is not None
+    assert message.message_text == "Kappa hello"
+    assert message.emotes == []
+    assert before <= message.event_ts <= datetime.now(UTC)
+
+
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_str(self, value: str) -> None:
+        self.sent.append(value)
+
+
+@pytest.mark.anyio
+async def test_a_line_that_fails_to_parse_is_skipped_without_dropping_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    received = []
+
+    async def on_message(message) -> None:
+        received.append(message.message_text)
+
+    async def on_status(_status) -> None:
+        return None
+
+    client = TwitchIrcClient(channels=["example"], on_message=on_message, on_status=on_status)
+    normalize = client._normalize_privmsg
+
+    def flaky_normalize(line: str):
+        if "boom" in line:
+            raise ValueError("unexpected shape")
+        return normalize(line)
+
+    monkeypatch.setattr(client, "_normalize_privmsg", flaky_normalize)
+    socket = _FakeSocket()
+
+    await client._handle_raw_message(
+        socket,
+        ":a!a@a.tmi.twitch.tv PRIVMSG #example :first\r\n"
+        ":b!b@b.tmi.twitch.tv PRIVMSG #example :boom\r\n"
+        "PING :tmi.twitch.tv\r\n"
+        ":c!c@c.tmi.twitch.tv PRIVMSG #example :third\r\n",
+    )
+
+    assert received == ["first", "third"]
+    assert socket.sent == ["PONG :tmi.twitch.tv"]

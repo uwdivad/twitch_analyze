@@ -6,9 +6,6 @@ enforces this), so a new setting must be described here before it shows up on th
 Env-only settings are left out of the page entirely.
 """
 
-import json
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -17,6 +14,7 @@ from annotated_types import Ge, Gt, Le, Lt
 from pydantic import ValidationError
 
 from app.core.config import ENV_ONLY_SETTINGS, Settings, get_settings, read_overrides
+from app.core.files import write_json_atomic
 from app.models.settings import SettingField, SettingGroup
 
 # When a saved change takes effect:
@@ -294,19 +292,6 @@ def feature_flags(settings: Settings) -> dict[str, bool]:
     return {name: bool(getattr(settings, key)) for name, key in FEATURE_FLAGS.items()}
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
 def save_overrides(updates: dict[str, Any]) -> set[str]:
     """Apply `updates` to the overrides file and return the keys whose effective value changed.
 
@@ -338,7 +323,7 @@ def save_overrides(updates: dict[str, Any]) -> set[str]:
         raise SettingsUpdateError(messages) from exc
 
     # Store the coerced values ("5" -> 5, "true" -> True) so the file stays typed.
-    _write_json_atomic(path, {key: getattr(validated, key) for key in overrides})
+    write_json_atomic(path, {key: getattr(validated, key) for key in overrides}, sort_keys=True)
     get_settings.cache_clear()
     after = get_settings()
     return {key for key in SPECS_BY_KEY if getattr(before, key) != getattr(after, key)}

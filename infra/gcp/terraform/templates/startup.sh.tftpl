@@ -133,6 +133,26 @@ services:
         limits:
           memory: 256M
 
+  transcript-worker:
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+
+  ocr-worker:
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+
+  # Exits straight away unless ENABLE_AUDIO_CAPTURE is set; the cap is for when it runs
+  # (streamlink + ffmpeg + the transcription client).
+  audio-capture:
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
   frontend:
     deploy:
       resources:

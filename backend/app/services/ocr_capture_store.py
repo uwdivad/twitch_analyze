@@ -16,9 +16,9 @@ import logging
 from contextlib import suppress
 from pathlib import Path
 
+from app.core.files import write_json_atomic
 from app.core.json import dumps, loads
 from app.models.ocr_capture import CaptureLogEntry, OcrCapture, OcrCaptureSample
-from app.services.ocr_watch import _write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ class CaptureStore:
 
     def save(self, capture: OcrCapture) -> None:
         try:
-            _write_json_atomic(self._capture_path(capture.capture_id), capture.model_dump(mode="json"))
+            write_json_atomic(self._capture_path(capture.capture_id), capture.model_dump(mode="json"))
         except OSError:
             logger.warning("Failed to save OCR capture %s", capture.capture_id, exc_info=True)
 

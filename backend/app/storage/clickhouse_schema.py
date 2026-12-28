@@ -4,6 +4,10 @@
 columns added later are also created here and applied idempotently at startup
 (the ``ensure_*`` methods of the repository).
 
+The ``*_DDL`` statements here repeat the ones in ``sql/init-clickhouse.sql`` (which
+``k8s/local/clickhouse-init-configmap.yaml`` embeds). ``tests/test_schema_sync.py``
+fails when the copies differ, so change them together.
+
 Each ``*_COLUMNS`` tuple is the single source of column order for its table: inserts
 pass it as ``column_names``, SELECTs join it, and the row mappers in ``clickhouse.py``
 build and read tuples in the same order.
@@ -85,6 +89,7 @@ TRANSCRIPT_SEGMENTS_DDL = """
     ENGINE = ReplacingMergeTree(created_at)
     PARTITION BY toYYYYMM(segment_started_at)
     ORDER BY (channel_login, session_id, segment_started_at, segment_id)
+    TTL toDateTime(segment_started_at) + INTERVAL 180 DAY DELETE
 """
 
 # -- stream_ocr_readings ---------------------------------------------------------
