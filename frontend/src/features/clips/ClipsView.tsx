@@ -1,6 +1,7 @@
 import React from 'react';
 
 import type { ClipMode } from '../../types';
+import { PollStalledNotice } from '../shared/PollStalledNotice';
 import { ClipForm } from './ClipForm';
 import { ClipRow } from './ClipRow';
 import { readStoredChannel, useClipJobs } from './useClipJobs';
@@ -45,6 +46,7 @@ export const ClipsView = React.memo(function ClipsView() {
           {clips.error}
         </div>
       ) : null}
+      <PollStalledNotice poll={clips.poll} className="clips-error" />
 
       <div className="clips-list card">
         <div className="clips-card-heading card-heading">

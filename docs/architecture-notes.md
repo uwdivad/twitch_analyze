@@ -167,7 +167,7 @@ Three features do not store chat and so do not go through Kafka or ClickHouse at
 - **Stream status** (the Streams view) is a read-through lookup. `StreamStatusService` asks Twitch, Kick and YouTube concurrently without API keys and keeps a short per-handle cache. One failing platform becomes that platform's error entry, never a failed request.
 - **OCR capture samples** are files (`<OCR_DATA_DIR>/captures/<id>.jsonl`), as in the notebook the feature came from. Only the name lookups a capture makes are published to `twitch.stream.ocr`.
 
-OCR watches and captures run as asyncio tasks inside the API process, like VOD and clip jobs. streamlink and ffmpeg are started with `subprocess` in threads because uvicorn's Windows event loop has no asyncio subprocess support.
+OCR watches and captures run as asyncio tasks inside the API process, like VOD and clip jobs. streamlink and ffmpeg are started with `subprocess` in threads because uvicorn's Windows event loop has no asyncio subprocess support. The audio capture worker does the same, since timed transcription runs it inside the API process.
 
 Two modules check whether a channel is live, on purpose. `services/stream_status.py` serves the Streams view (one lookup, cached, returns `PlatformStatus` with player details). `ingestion/live_status.py` serves the OCR agent and captures (per-platform sources with `check` and `search`, never raise, validate the handle first because the name came from untrusted on-screen text).
 

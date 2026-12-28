@@ -286,6 +286,17 @@ class VodAnalysisService:
                 message = self._normalize(node, video)
                 if message is None:
                     continue
+                if fetched >= max_comments:
+                    # Stop at the first comment over the limit, before publishing it, so
+                    # an oversized VOD never puts more than the limit on the topic.
+                    self._update(
+                        video_id,
+                        pages_fetched=pages,
+                        fetched_comments=fetched,
+                        last_offset_seconds=last_offset,
+                    )
+                    await self._flush()
+                    raise _VodFailure(f"VOD has more than {max_comments} chat comments")
                 await self._kafka.publish(message)
                 CHAT_MESSAGES_INGESTED.labels(source=VOD_METRIC_SOURCE, channel=message.channel_login).inc()
                 fetched += 1
@@ -297,9 +308,6 @@ class VodAnalysisService:
                 fetched_comments=fetched,
                 last_offset_seconds=last_offset,
             )
-            if fetched > max_comments:
-                await self._flush()
-                raise _VodFailure(f"VOD has more than {max_comments} chat comments")
             if pages % FLUSH_EVERY_PAGES == 0:
                 await self._flush()
         await self._flush()

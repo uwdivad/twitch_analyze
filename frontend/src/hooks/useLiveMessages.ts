@@ -9,7 +9,6 @@ function streamUrl(): string {
 }
 
 type UseLiveMessagesArgs = {
-  activeChannel: string;
   enabled: boolean;
   onMessage: (message: ChatMessage) => void;
 };
@@ -17,7 +16,8 @@ type UseLiveMessagesArgs = {
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 
-export function useLiveMessages({ activeChannel, enabled, onMessage }: UseLiveMessagesArgs): SocketState {
+// Delivers every chat message of every channel; the caller files them by channel.
+export function useLiveMessages({ enabled, onMessage }: UseLiveMessagesArgs): SocketState {
   const [socketState, setSocketState] = React.useState<SocketState>('connecting');
 
   React.useEffect(() => {
@@ -76,10 +76,7 @@ export function useLiveMessages({ activeChannel, enabled, onMessage }: UseLiveMe
           return;
         }
 
-        const message = compactChatMessage(envelope.payload);
-        if (!activeChannel || message.channel_login === activeChannel) {
-          onMessage(message);
-        }
+        onMessage(compactChatMessage(envelope.payload));
       };
     };
 
@@ -92,7 +89,7 @@ export function useLiveMessages({ activeChannel, enabled, onMessage }: UseLiveMe
       }
       source?.close();
     };
-  }, [activeChannel, enabled, onMessage]);
+  }, [enabled, onMessage]);
 
   return socketState;
 }

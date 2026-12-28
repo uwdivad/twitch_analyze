@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import subprocess
+import threading
 from collections import deque
 from collections.abc import AsyncIterator, Set
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -65,6 +67,135 @@ def parse_chunk_started_at(path: Path) -> datetime | None:
         return datetime.strptime(path.stem, CHUNK_TIMESTAMP_FORMAT).replace(tzinfo=UTC)
     except ValueError:
         return None
+
+
+# How long a stopped process gets to exit before it is killed, and how long ffmpeg
+# gets to finish the last chunk once streamlink has stopped feeding it.
+PROCESS_STOP_GRACE_SECONDS = 5
+STDERR_TAIL_LINES = 50
+# The longest stderr "line" kept in one piece; longer output is split.
+STDERR_MAX_LINE_BYTES = 65536
+# How often a running pipeline is checked for an exited process.
+EXIT_POLL_SECONDS = 0.25
+
+
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    """Blocking: terminate a process, then kill it if it ignores that."""
+    if process.poll() is not None:
+        return
+    with suppress(OSError):
+        process.terminate()
+    try:
+        process.wait(timeout=PROCESS_STOP_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            process.kill()
+        process.wait()
+
+
+def _tail_stderr(process: subprocess.Popen[bytes]) -> tuple[threading.Thread | None, deque[str]]:
+    """Read a process's stderr on a thread, keeping only the last lines.
+
+    Verbose tools (streamlink/ffmpeg) can fill the ~64KB OS pipe buffer and deadlock
+    the capture if stderr is never read while the process runs.
+    """
+    lines: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
+    stderr = process.stderr
+    if stderr is None:
+        return None, lines
+
+    def drain() -> None:
+        try:
+            for raw_line in iter(lambda: stderr.readline(STDERR_MAX_LINE_BYTES), b""):
+                lines.append(raw_line.decode("utf-8", errors="replace").rstrip("\r\n"))
+        except (OSError, ValueError):
+            logger.debug("stderr drain failed", exc_info=True)
+
+    thread = threading.Thread(target=drain, name="audio-capture-stderr", daemon=True)
+    thread.start()
+    return thread, lines
+
+
+@dataclass
+class CapturePipeline:
+    """A running ``streamlink | ffmpeg`` pair."""
+
+    streamlink: subprocess.Popen[bytes]
+    ffmpeg: subprocess.Popen[bytes]
+    _stderr_threads: list[threading.Thread] = field(default_factory=list)
+    streamlink_stderr: deque[str] = field(default_factory=deque)
+    ffmpeg_stderr: deque[str] = field(default_factory=deque)
+
+    @classmethod
+    def start(cls, streamlink_command: list[str], ffmpeg_command: list[str], env: dict[str, str]) -> "CapturePipeline":
+        """Blocking: start both processes with streamlink's stdout piped into ffmpeg.
+
+        If ffmpeg cannot be started, the streamlink process already running is stopped.
+        """
+        streamlink = subprocess.Popen(
+            streamlink_command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            ffmpeg = subprocess.Popen(
+                ffmpeg_command,
+                stdin=streamlink.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except BaseException:
+            _stop_process(streamlink)
+            for pipe in (streamlink.stdout, streamlink.stderr):
+                if pipe is not None:
+                    pipe.close()
+            raise
+        # ffmpeg has its own handle on the pipe. Closing ours means streamlink gets a
+        # broken pipe (and exits) if ffmpeg dies.
+        if streamlink.stdout is not None:
+            streamlink.stdout.close()
+
+        pipeline = cls(streamlink=streamlink, ffmpeg=ffmpeg)
+        for process, attribute in ((streamlink, "streamlink_stderr"), (ffmpeg, "ffmpeg_stderr")):
+            thread, lines = _tail_stderr(process)
+            setattr(pipeline, attribute, lines)
+            if thread is not None:
+                pipeline._stderr_threads.append(thread)
+        return pipeline
+
+    def exited(self) -> bool:
+        return self.streamlink.poll() is not None or self.ffmpeg.poll() is not None
+
+    async def wait_exit(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds; True as soon as either process has exited."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not self.exited():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(EXIT_POLL_SECONDS, remaining))
+        return True
+
+    def stop(self) -> None:
+        """Blocking: stop both processes and finish reading their stderr.
+
+        streamlink goes first so ffmpeg sees the end of its input and closes the chunk
+        it is writing; ffmpeg is only terminated if it does not finish on its own.
+        """
+        _stop_process(self.streamlink)
+        with suppress(subprocess.TimeoutExpired):
+            self.ffmpeg.wait(timeout=PROCESS_STOP_GRACE_SECONDS)
+        _stop_process(self.ffmpeg)
+        for thread in self._stderr_threads:
+            thread.join(timeout=2)
+        for process in (self.streamlink, self.ffmpeg):
+            if process.stderr is not None:
+                with suppress(OSError):
+                    process.stderr.close()
 
 
 class AudioCaptureWorker:
@@ -130,13 +261,13 @@ class AudioCaptureWorker:
     async def _capture_until_exit(self, channel_login: str, channel_dir: Path, processed: set[Path]) -> None:
         """Capture until streamlink or ffmpeg exits or the worker is stopped,
         transcribing finished chunks as they appear."""
-        async with self._capture_pipeline(channel_login, channel_dir) as exits:
+        async with self._capture_pipeline(channel_login, channel_dir) as pipeline:
             logger.info("Started audio capture for %s", channel_login)
             while not self._stop.is_set():
-                done, _ = await asyncio.wait(exits, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                exited = await pipeline.wait_exit(2)
                 await self._process_chunks(channel_login, channel_dir, processed)
                 await self._cleanup_expired_chunks(channel_dir, processed)
-                if done:
+                if exited:
                     break
 
     async def capture_channel_for_duration(self, channel_login: str, duration_seconds: int) -> int:
@@ -167,7 +298,7 @@ class AudioCaptureWorker:
     ) -> None:
         """Like ``_capture_until_exit`` but also ends after ``duration_seconds``,
         and leaves the ``existing`` chunks of earlier captures alone."""
-        async with self._capture_pipeline(channel_login, channel_dir) as exits:
+        async with self._capture_pipeline(channel_login, channel_dir) as pipeline:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + duration_seconds
             logger.info("Started timed audio capture for %s (%ss)", channel_login, duration_seconds)
@@ -175,9 +306,9 @@ class AudioCaptureWorker:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     break
-                done, _ = await asyncio.wait(exits, timeout=min(2, remaining), return_when=asyncio.FIRST_COMPLETED)
+                exited = await pipeline.wait_exit(min(2, remaining))
                 await self._process_chunks(channel_login, channel_dir, processed, skip=existing)
-                if done:
+                if exited:
                     break
 
     @asynccontextmanager
@@ -185,82 +316,43 @@ class AudioCaptureWorker:
         self,
         channel_login: str,
         channel_dir: Path,
-    ) -> AsyncIterator[set[asyncio.Task[int]]]:
+    ) -> AsyncIterator[CapturePipeline]:
         """Run ``streamlink | ffmpeg``, which writes timestamped WAV chunks into ``channel_dir``.
 
-        Yields the exit tasks of both processes so the caller can wait for either to
-        end. Leaving the block stops both processes; unless the block raised, a
-        non-zero exit is then logged with the tail of that process's stderr.
+        Both run through the blocking ``subprocess`` API (in threads), not asyncio
+        subprocesses: uvicorn's Windows event loop has no subprocess support, and timed
+        transcription runs inside the API process.
+
+        Leaving the block stops both processes. A process that had already exited on
+        its own with a non-zero code is logged with the tail of its stderr.
         """
         output_pattern = channel_dir / f"{CHUNK_TIMESTAMP_FORMAT}.wav"
-        # TZ=UTC: ffmpeg's -strftime uses local time, and chunk names are read back as UTC.
+        # TZ: ffmpeg's -strftime uses local time, and chunk names are read back as UTC.
+        # "UTC0" is the form both POSIX and the Windows C runtime accept.
         env = dict(os.environ)
-        env["TZ"] = "UTC"
-        streamlink = await asyncio.create_subprocess_exec(
-            *build_streamlink_command(channel_login),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
+        env["TZ"] = "UTC0"
+        pipeline = await asyncio.to_thread(
+            CapturePipeline.start,
+            build_streamlink_command(channel_login),
+            build_ffmpeg_command(output_pattern, self._settings.audio_segment_seconds),
+            env,
         )
-        if streamlink.stdout is None:
-            raise RuntimeError("Streamlink stdout pipe was not created")
-        ffmpeg = await asyncio.create_subprocess_exec(
-            *build_ffmpeg_command(output_pattern, self._settings.audio_segment_seconds),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        streamlink_stderr_task, streamlink_stderr = self._start_stderr_drain(streamlink)
-        ffmpeg_stderr_task, ffmpeg_stderr = self._start_stderr_drain(ffmpeg)
-        pump_task = asyncio.create_task(self._pump_stream(streamlink, ffmpeg))
-        streamlink_wait = asyncio.create_task(streamlink.wait())
-        ffmpeg_wait = asyncio.create_task(ffmpeg.wait())
-
+        streamlink_exit: int | None = None
+        ffmpeg_exit: int | None = None
         try:
-            yield {streamlink_wait, ffmpeg_wait}
+            yield pipeline
         finally:
-            pump_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await pump_task
-            await self._terminate_process(ffmpeg)
-            await self._terminate_process(streamlink)
-            for wait_task in (streamlink_wait, ffmpeg_wait):
-                if not wait_task.done():
-                    wait_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await wait_task
-            await self._finish_stderr_drain(streamlink_stderr_task)
-            await self._finish_stderr_drain(ffmpeg_stderr_task)
+            # Exit codes from before the stop: a process we terminate ourselves is not a failure.
+            streamlink_exit = pipeline.streamlink.poll()
+            ffmpeg_exit = pipeline.ffmpeg.poll()
+            await asyncio.to_thread(pipeline.stop)
 
-        streamlink_error = "\n".join(streamlink_stderr).strip()
-        ffmpeg_error = "\n".join(ffmpeg_stderr).strip()
-        if streamlink.returncode not in (0, None):
-            logger.warning("Streamlink exited for %s with %s: %s", channel_login, streamlink.returncode, streamlink_error)
-        if ffmpeg.returncode not in (0, None):
-            logger.warning("FFmpeg exited for %s with %s: %s", channel_login, ffmpeg.returncode, ffmpeg_error)
-
-    async def _pump_stream(
-        self,
-        streamlink: asyncio.subprocess.Process,
-        ffmpeg: asyncio.subprocess.Process,
-    ) -> None:
-        if streamlink.stdout is None or ffmpeg.stdin is None:
-            return
-        try:
-            while not self._stop.is_set():
-                data = await streamlink.stdout.read(65536)
-                if not data:
-                    break
-                ffmpeg.stdin.write(data)
-                await ffmpeg.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            if ffmpeg.stdin is not None:
-                ffmpeg.stdin.close()
-                with suppress(BrokenPipeError, ConnectionResetError):
-                    await ffmpeg.stdin.wait_closed()
+        if streamlink_exit not in (0, None):
+            detail = "\n".join(pipeline.streamlink_stderr).strip()
+            logger.warning("Streamlink exited for %s with %s: %s", channel_login, streamlink_exit, detail)
+        if ffmpeg_exit not in (0, None):
+            detail = "\n".join(pipeline.ffmpeg_stderr).strip()
+            logger.warning("FFmpeg exited for %s with %s: %s", channel_login, ffmpeg_exit, detail)
 
     async def _process_chunks(
         self,
@@ -352,69 +444,6 @@ class AudioCaptureWorker:
             with suppress(FileNotFoundError):
                 path.unlink()
             processed.discard(path)
-
-    async def _terminate_process(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is not None:
-            return
-        process.terminate()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
-
-    def _start_stderr_drain(
-        self,
-        process: asyncio.subprocess.Process,
-        max_lines: int = 50,
-    ) -> tuple[asyncio.Task | None, deque[str]]:
-        """Continuously drain a subprocess stderr pipe into a bounded line buffer.
-
-        Verbose tools (streamlink/ffmpeg) can fill the ~64KB OS pipe buffer and deadlock
-        the capture if stderr is never read while the process runs. The returned deque
-        keeps only the last `max_lines` lines for error reporting.
-        """
-        lines: deque[str] = deque(maxlen=max_lines)
-        stderr = process.stderr
-        if stderr is None:
-            return None, lines
-
-        async def _drain() -> None:
-            buffer = b""
-            try:
-                while True:
-                    chunk = await stderr.read(4096)
-                    if not chunk:
-                        break
-                    buffer += chunk
-                    *complete, buffer = buffer.split(b"\n")
-                    for raw_line in complete:
-                        lines.append(raw_line.decode("utf-8", errors="replace").rstrip("\r"))
-                    if len(buffer) > 65536:
-                        lines.append(buffer.decode("utf-8", errors="replace"))
-                        buffer = b""
-                if buffer:
-                    lines.append(buffer.decode("utf-8", errors="replace").rstrip("\r"))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug("stderr drain failed", exc_info=True)
-
-        return asyncio.create_task(_drain()), lines
-
-    async def _finish_stderr_drain(self, task: asyncio.Task | None) -> None:
-        if task is None:
-            return
-        # The process has been terminated, so the pipe hits EOF almost immediately;
-        # the timeout is just a safety net.
-        try:
-            await asyncio.wait_for(task, timeout=2)
-        except TimeoutError:
-            pass
-        if not task.done():
-            task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
 
 
 async def main() -> None:

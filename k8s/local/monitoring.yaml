@@ -21,6 +21,16 @@ data:
           - targets:
               - worker:9101
 
+      - job_name: transcript-worker
+        static_configs:
+          - targets:
+              - transcript-worker:9102
+
+      - job_name: ocr-worker
+        static_configs:
+          - targets:
+              - ocr-worker:9103
+
       - job_name: kafka
         static_configs:
           - targets:

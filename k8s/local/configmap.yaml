@@ -17,5 +17,7 @@ data:
   CLICKHOUSE_DATABASE: twitch_analyze
   RECENT_MESSAGE_LIMIT: "500"
   ENABLE_TWITCH_INGESTION: "true"
+  # Set to "true" before scaling the audio-capture deployment up (see audio-capture.yaml).
+  ENABLE_AUDIO_CAPTURE: "false"
   CORS_ORIGINS: http://localhost:5173,http://localhost:30080
   VITE_BACKEND_PROXY_TARGET: http://backend:8000

@@ -4,7 +4,12 @@ These manifests run the project in Docker Desktop Kubernetes for production-beha
 
 ## Scope
 
-The manifests cover the core chat pipeline only: Kafka, ClickHouse, the backend API, the ClickHouse consumer (`worker`), the frontend and monitoring. The newer Compose services `transcript-worker`, `ocr-worker` and `audio-capture` have no manifests here, and the backend pods have no persistent volumes for clips (`CLIP_OUTPUT_DIR`), OCR data (`OCR_DATA_DIR`) or dashboard-saved settings. Chat ingestion, analytics, summaries, VOD analysis and the Streams view work; OCR readings are not stored in ClickHouse, and clips and saved settings are lost when a backend pod restarts. Use Docker Compose for those features.
+The manifests cover Kafka, ClickHouse, the backend API, the three ClickHouse consumers (`worker` for chat, `transcript-worker`, `ocr-worker`), `audio-capture`, the frontend and monitoring.
+
+Two things differ from Docker Compose:
+
+- `audio-capture` starts with 0 replicas, because the process exits unless audio capture is enabled. `audio-capture.yaml` lists the three steps to turn it on.
+- The backend pod has no persistent volumes for clips (`CLIP_OUTPUT_DIR`), OCR data (`OCR_DATA_DIR`) or dashboard-saved settings, so clips, OCR watch definitions, capture files and saved settings are lost when the backend pod restarts. OCR readings and transcripts are in ClickHouse and survive. Use Docker Compose when those files need to last.
 
 ## Prerequisites
 
@@ -56,6 +61,8 @@ Watch rollout state:
 ```bash
 kubectl -n twitch-analyze rollout status deployment/backend
 kubectl -n twitch-analyze rollout status deployment/worker
+kubectl -n twitch-analyze rollout status deployment/transcript-worker
+kubectl -n twitch-analyze rollout status deployment/ocr-worker
 kubectl -n twitch-analyze rollout status deployment/frontend
 ```
 
@@ -64,6 +71,8 @@ View logs:
 ```bash
 kubectl -n twitch-analyze logs deployment/backend
 kubectl -n twitch-analyze logs deployment/worker
+kubectl -n twitch-analyze logs deployment/transcript-worker
+kubectl -n twitch-analyze logs deployment/ocr-worker
 kubectl -n twitch-analyze logs statefulset/kafka
 kubectl -n twitch-analyze logs statefulset/clickhouse
 ```
@@ -74,6 +83,8 @@ Restart a workload after rebuilding an image:
 kubectl -n twitch-analyze rollout restart deployment/backend
 kubectl -n twitch-analyze rollout restart deployment/frontend
 kubectl -n twitch-analyze rollout restart deployment/worker
+kubectl -n twitch-analyze rollout restart deployment/transcript-worker
+kubectl -n twitch-analyze rollout restart deployment/ocr-worker
 ```
 
 Delete the local cluster resources:

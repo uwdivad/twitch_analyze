@@ -187,7 +187,6 @@ export function useLiveDashboard({
   // The stream is not filtered by channel: every channel's messages feed the
   // per-channel volume cache, and the flush filters what the view shows.
   const socketState = useLiveMessages({
-    activeChannel: '',
     enabled: showLiveFeed,
     onMessage: handleLiveMessage
   });

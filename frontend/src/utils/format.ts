@@ -1,18 +1,32 @@
+// Shown in place of a time that cannot be read as a date.
+const NO_TIME = '--:--';
+
+const TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false
+});
+
+const MINUTE_TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
+
+// Intl's format() throws a RangeError on an invalid date, which would take the whole
+// view down with it, so an unreadable value becomes a placeholder.
+function formatWith(format: Intl.DateTimeFormat, value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? NO_TIME : format.format(date);
+}
+
 export function formatTime(value: string): string {
-  return new Intl.DateTimeFormat(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  }).format(new Date(value));
+  return formatWith(TIME_FORMAT, value);
 }
 
 export function formatMinuteTime(value: string): string {
-  return new Intl.DateTimeFormat(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).format(new Date(value));
+  return formatWith(MINUTE_TIME_FORMAT, value);
 }
 
 // Formats a VOD offset as "h:mm:ss" (>= 1 hour) or "m:ss".

@@ -417,7 +417,10 @@ It reduces memory for:
 - Kafka
 - ClickHouse
 - Backend
-- Worker
+- Worker (the ClickHouse chat consumer)
+- Transcript worker
+- OCR worker
+- Audio capture
 - Frontend
 - Caddy
 

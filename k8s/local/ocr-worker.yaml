@@ -1,0 +1,57 @@
+# Writes stream OCR readings (topic twitch.stream.ocr) to ClickHouse. The OCR watches
+# and captures themselves run inside the backend pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ocr-worker
+  namespace: twitch-analyze
+spec:
+  selector:
+    app: ocr-worker
+  ports:
+    - name: metrics
+      port: 9103
+      targetPort: 9103
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ocr-worker
+  namespace: twitch-analyze
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ocr-worker
+  template:
+    metadata:
+      labels:
+        app: ocr-worker
+    spec:
+      containers:
+        - name: ocr-worker
+          image: twitch-analyze-backend:local
+          imagePullPolicy: Never
+          command:
+            - python
+            - -m
+            - app.workers.ocr_consumer
+          ports:
+            - containerPort: 9103
+              name: metrics
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          readinessProbe:
+            tcpSocket:
+              port: 9103
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            tcpSocket:
+              port: 9103
+            initialDelaySeconds: 45
+            periodSeconds: 10

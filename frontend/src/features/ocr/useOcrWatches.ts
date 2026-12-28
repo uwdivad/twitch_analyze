@@ -4,7 +4,7 @@ import { createWatch, deleteWatch, loadReadings, loadWatches, setWatchEnabled, t
 import type { OcrReading, OcrWatchState } from '../../types';
 import { errorMessage } from '../shared/errors';
 import { useIdSet } from '../shared/useIdSet';
-import { usePollWhile } from '../shared/usePollWhile';
+import { usePollWhile, type PollStatus } from '../shared/usePollWhile';
 import { writeStoredChannel } from './ocrStorage';
 
 const POLL_INTERVAL_MS = 3000;
@@ -22,6 +22,8 @@ export type UseOcrWatches = {
   isStarting: boolean;
   busyIds: ReadonlySet<string>;
   error: string;
+  // The polling loop: whether it gave up, and how to restart it.
+  poll: PollStatus;
   create: (watch: NewWatch) => Promise<boolean>;
   setEnabled: (watchId: string, enabled: boolean) => Promise<void>;
   remove: (watchId: string) => Promise<void>;
@@ -106,7 +108,7 @@ export function useOcrWatches(): UseOcrWatches {
     .sort()
     .join(',');
 
-  usePollWhile(activeKey, { intervalMs: POLL_INTERVAL_MS, poll: refresh, onGiveUp: setError });
+  const poll = usePollWhile(activeKey, { intervalMs: POLL_INTERVAL_MS, poll: refresh });
 
-  return { watches, readings, isStarting, busyIds, error, create, setEnabled, remove };
+  return { watches, readings, isStarting, busyIds, error, poll, create, setEnabled, remove };
 }

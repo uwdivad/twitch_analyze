@@ -1,0 +1,56 @@
+# Writes transcript segments (topic twitch.stream.transcripts) to ClickHouse.
+apiVersion: v1
+kind: Service
+metadata:
+  name: transcript-worker
+  namespace: twitch-analyze
+spec:
+  selector:
+    app: transcript-worker
+  ports:
+    - name: metrics
+      port: 9102
+      targetPort: 9102
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: transcript-worker
+  namespace: twitch-analyze
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: transcript-worker
+  template:
+    metadata:
+      labels:
+        app: transcript-worker
+    spec:
+      containers:
+        - name: transcript-worker
+          image: twitch-analyze-backend:local
+          imagePullPolicy: Never
+          command:
+            - python
+            - -m
+            - app.workers.transcript_consumer
+          ports:
+            - containerPort: 9102
+              name: metrics
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          readinessProbe:
+            tcpSocket:
+              port: 9102
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            tcpSocket:
+              port: 9102
+            initialDelaySeconds: 45
+            periodSeconds: 10
